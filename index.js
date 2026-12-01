@@ -1,15 +1,8 @@
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    Browsers
-} = require('baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers } = require('baileys');
 const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const express = require('express');
 const mqtt = require('mqtt');
-const fs = require('fs');
-const path = require('path');
 const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
@@ -17,23 +10,8 @@ require('dotenv').config();
 // 1. Express Server (Live QR + Render 24/7 Keep-Alive)
 const app = express();
 const PORT = process.env.PORT || 8000;
-const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
-
 let latestQR = "";
 let isConnected = false;
-let isStartingWa = false;
-let waRetryCount = 0;
-
-function nukeAuthFolder() {
-    try {
-        if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-            console.log("🧹 Wiped auth_info_baileys folder cleanly.");
-        }
-    } catch (e) {
-        console.error("⚠️ Failed wiping auth folder:", e.message);
-    }
-}
 
 // 2. MQTT Setup (WSS TLS on Port 8884 matching your Hub settings)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -94,6 +72,7 @@ function hexToClkPacket(hexColor) {
     return `7E 00 05 03 ${r} ${g} ${b} 00 EF`;
 }
 
+// Execute any light command or preset
 function executeLightCommand(cmd) {
     if (!cmd || typeof cmd !== 'object') return false;
     const { target, state, hex } = cmd;
@@ -107,7 +86,9 @@ function executeLightCommand(cmd) {
     }
 
     if (target === 'clk') {
-        if (state === 'OFF') return publishMqtt('clk', 'OFF');
+        if (state === 'OFF') {
+            return publishMqtt('clk', 'OFF');
+        }
         if (hex) {
             publishMqtt('clk', 'ON');
             setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 350);
@@ -131,7 +112,7 @@ function executeLightCommand(cmd) {
             }
         }
         if (p.gatt_state) {
-            setTimeout(() => publishMqtt('gatt', p.gatt_state), 2000);
+            setTimeout(() => publishMqtt('gatt', p.gatt_state), 2000); // Staggered 2s delay matching ESP32 bridge
         }
         return true;
     }
@@ -144,11 +125,7 @@ app.get('/', (req, res) => {
         return res.send(`<h2>🚀 Drake Unified Bot is Online!</h2><p>MQTT (${MQTT_URL}): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`);
     }
     if (!latestQR) {
-        return res.send(`
-            <h2>⏳ Waiting for WhatsApp QR code... Refreshing every 3 seconds.</h2>
-            <p><a href="/reset-wa">Force Fresh QR (Wipe Auth)</a></p>
-            <script>setTimeout(()=>location.reload(), 3000)</script>
-        `);
+        return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
     }
     const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(latestQR)}`;
     res.send(`
@@ -156,20 +133,9 @@ app.get('/', (req, res) => {
             <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
             <img src="${qrImgUrl}" style="border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" />
             <p>Page auto-refreshes every 15 seconds.</p>
-            <p><a href="/reset-wa">Need a new QR? Wipe Auth</a></p>
             <script>setTimeout(()=>location.reload(), 15000)</script>
         </div>
     `);
-});
-
-app.get('/reset-wa', (req, res) => {
-    latestQR = "";
-    isConnected = false;
-    isStartingWa = false;
-    waRetryCount = 0;
-    nukeAuthFolder();
-    setTimeout(() => startDrake(), 1000);
-    res.send('<h2>🔄 Auth wiped & restarting WhatsApp socket...</h2><script>setTimeout(()=>location.href="/", 3000)</script>');
 });
 
 app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${PORT}`));
@@ -250,7 +216,8 @@ async function saveBusinessMemory(jsonPayload) {
         const { error } = await supabase
             .from('business_instructions')
             .upsert({ id: 'main', data: jsonPayload }, { onConflict: 'id' });
-        return !error;
+        if (error) return false;
+        return true;
     } catch (e) {
         return false;
     }
@@ -339,7 +306,7 @@ async function getActiveSchedules() {
             .select('*')
             .eq('active', true)
             .order('run_at', { ascending: true });
-        return Array.isArray(data) ? data : [];
+        return data || [];
     } catch (e) {
         return [];
     }
@@ -353,7 +320,7 @@ async function cancelSchedules(keyword) {
         }
         const activeList = await getActiveSchedules();
         for (const item of activeList) {
-            if (item?.id && (item.title || '').toLowerCase().includes(keyword.toLowerCase())) {
+            if ((item.title || '').toLowerCase().includes(keyword.toLowerCase())) {
                 await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
             }
         }
@@ -363,6 +330,7 @@ async function cancelSchedules(keyword) {
     }
 }
 
+// Background loop checking due schedules every 15 seconds
 setInterval(async () => {
     try {
         const nowIso = new Date().toISOString();
@@ -372,22 +340,21 @@ setInterval(async () => {
             .eq('active', true)
             .lte('run_at', nowIso);
 
-        if (error || !Array.isArray(dueItems) || dueItems.length === 0) return;
+        if (error || !dueItems || dueItems.length === 0) return;
 
         for (const item of dueItems) {
-            if (!item || !item.id) continue;
-            console.log(`⏰ [EXECUTING SCHEDULE] ${item.title || item.id} (${item.action_type})`);
+            console.log(`⏰ [EXECUTING SCHEDULE] ${item.title} (${item.action_type})`);
 
             if (item.action_type === 'light') {
                 executeLightCommand(item.payload);
-                if (activeSock && isConnected) {
+                if (activeSock) {
                     const targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
                     const sent = await activeSock.sendMessage(targetJid, {
-                        text: `⏰ *Scheduled Light Action Executed:* ${item.title || 'Light Action'}`
+                        text: `⏰ *Scheduled Light Action Executed:* ${item.title}`
                     });
                     if (sent?.key?.id) botSentIds.add(sent.key.id);
                 }
-            } else if (item.action_type === 'whatsapp_msg' && activeSock && isConnected) {
+            } else if (item.action_type === 'whatsapp_msg' && activeSock) {
                 const rawTarget = String(item.payload?.phone || OWNER_PHONE).replace(/\D/g, '');
                 let targetJid;
                 if (String(item.payload?.phone || '').includes('@')) {
@@ -407,7 +374,7 @@ setInterval(async () => {
             }
 
             if (item.recurrence === 'daily') {
-                const nextRun = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+                const nextRun = new Date(new Date(item.run_at).getTime() + 24 * 60 * 60 * 1000).toISOString();
                 await supabase.from('drake_schedules').update({ run_at: nextRun }).eq('id', item.id);
             } else {
                 await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
@@ -477,205 +444,176 @@ Instructions:
 
 // --- WHATSAPP SOCKET CONNECTION ---
 async function startDrake() {
-    if (isStartingWa) return;
-    isStartingWa = true;
+    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
-    try {
-        console.log("🔄 Initializing WhatsApp socket...");
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const sock = makeWASocket({
+        auth: state,
+        logger: pino({ level: 'silent' }),
+        browser: Browsers.ubuntu('Chrome'),
+        printQRInTerminal: false
+    });
+    activeSock = sock;
 
-        const sock = makeWASocket({
-            auth: state,
-            logger: pino({ level: 'silent' }),
-            browser: Browsers.windows('Desktop'),
-            markOnlineOnConnect: false,
-            printQRInTerminal: false,
-            connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000
-        });
-        activeSock = sock;
-        isStartingWa = false;
+    sock.ev.on('creds.update', saveCreds);
 
-        sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', (update) => {
+        const { connection, lastDisconnect, qr } = update;
+        if (qr) {
+            latestQR = qr;
+            isConnected = false;
+            console.log('📱 New QR generated! Open your Render URL to scan it.');
+        }
+        if (connection === 'close') {
+            isConnected = false;
+            const statusCode = (lastDisconnect?.error instanceof Boom)
+                ? lastDisconnect.error.output.statusCode
+                : 0;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            if (shouldReconnect) startDrake();
+        } else if (connection === 'open') {
+            latestQR = "";
+            isConnected = true;
+            console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory) is online!');
+        }
+    });
 
-        sock.ev.on('connection.update', (update) => {
-            const { connection, lastDisconnect, qr } = update;
-            if (qr) {
-                waRetryCount = 0;
-                latestQR = qr;
-                isConnected = false;
-                console.log('📱 QR code ready! Open https://drakewaha.onrender.com to scan.');
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify') return;
+
+        for (const msg of messages) {
+            if (!msg.message) continue;
+            const msgId = msg.key.id;
+            if (!msgId) continue;
+
+            if (botSentIds.has(msgId)) {
+                botSentIds.delete(msgId);
+                continue;
             }
-            if (connection === 'close') {
-                isConnected = false;
-                const statusCode = (lastDisconnect?.error instanceof Boom)
-                    ? lastDisconnect.error.output.statusCode
-                    : 0;
-
-                waRetryCount += 1;
-                console.log(`⚠️ WA connection closed (code: ${statusCode}, attempt: ${waRetryCount}).`);
-
-                if (statusCode === DisconnectReason.loggedOut || statusCode === 405) {
-                    latestQR = "";
-                    nukeAuthFolder();
-                    const delayMs = Math.min(30000, 10000 * waRetryCount);
-                    setTimeout(() => {
-                        isStartingWa = false;
-                        startDrake();
-                    }, delayMs);
-                    return;
-                }
-
-                const delayMs = Math.min(20000, 5000 * waRetryCount);
-                setTimeout(() => {
-                    isStartingWa = false;
-                    startDrake();
-                }, delayMs);
-            } else if (connection === 'open') {
-                waRetryCount = 0;
-                latestQR = "";
-                isConnected = true;
-                console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory) is online!');
+            if (processedMsgIds.has(msgId)) continue;
+            processedMsgIds.add(msgId);
+            if (processedMsgIds.size > 500) {
+                processedMsgIds.delete(processedMsgIds.values().next().value);
             }
-        });
 
-        sock.ev.on('messages.upsert', async ({ messages, type }) => {
-            if (type !== 'notify') return;
+            const remoteJid = msg.key.remoteJid || "";
+            if (remoteJid.includes('status@broadcast')) continue;
 
-            for (const msg of messages) {
-                if (!msg.message) continue;
-                const msgId = msg.key.id;
-                if (!msgId) continue;
+            const isGroup = remoteJid.endsWith('@g.us');
+            const participantJid = isGroup ? (msg.key.participant || "") : remoteJid;
 
-                if (botSentIds.has(msgId)) {
-                    botSentIds.delete(msgId);
-                    continue;
+            const isSelfOrigin = Boolean(msg.key.fromMe);
+            const rawPhone = isGroup
+                ? participantJid.split('@')[0].split(':')[0]
+                : (isSelfOrigin ? OWNER_PHONE : remoteJid.split('@')[0].split(':')[0]);
+
+            const senderName = isSelfOrigin
+                ? "Himnish"
+                : (msg.pushName || (rawPhone.includes(OWNER_PHONE) ? "Himnish" : "Member"));
+
+            const isOwner = (
+                isSelfOrigin ||
+                rawPhone.includes(OWNER_PHONE) ||
+                senderName.toLowerCase().includes('himnish')
+            );
+
+            const isSelfDM = !isGroup && isSelfOrigin && (remoteJid.includes(OWNER_PHONE) || remoteJid.includes('@lid'));
+            if (!isGroup && isSelfOrigin && !isSelfDM) continue;
+
+            const messageText = extractText(msg.message);
+            if (!messageText) continue;
+
+            const reply = async (text) => {
+                const sent = await sock.sendMessage(remoteJid, { text }, { quoted: msg });
+                if (sent?.key?.id) {
+                    botSentIds.add(sent.key.id);
+                    processedMsgIds.add(sent.key.id);
                 }
-                if (processedMsgIds.has(msgId)) continue;
-                processedMsgIds.add(msgId);
-                if (processedMsgIds.size > 500) {
-                    processedMsgIds.delete(processedMsgIds.values().next().value);
-                }
+            };
 
-                const remoteJid = msg.key.remoteJid || "";
-                if (remoteJid.includes('status@broadcast')) continue;
-
-                const isGroup = remoteJid.endsWith('@g.us');
-                const participantJid = isGroup ? (msg.key.participant || "") : remoteJid;
-
-                const isSelfOrigin = Boolean(msg.key.fromMe);
-                const rawPhone = isGroup
-                    ? participantJid.split('@')[0].split(':')[0]
-                    : (isSelfOrigin ? OWNER_PHONE : remoteJid.split('@')[0].split(':')[0]);
-
-                const senderName = isSelfOrigin
-                    ? "Himnish"
-                    : (msg.pushName || (rawPhone.includes(OWNER_PHONE) ? "Himnish" : "Member"));
-
-                const isOwner = (
-                    isSelfOrigin ||
-                    rawPhone.includes(OWNER_PHONE) ||
-                    senderName.toLowerCase().includes('himnish')
-                );
-
-                const isSelfDM = !isGroup && isSelfOrigin && (remoteJid.includes(OWNER_PHONE) || remoteJid.includes('@lid'));
-                if (!isGroup && isSelfOrigin && !isSelfDM) continue;
-
-                const messageText = extractText(msg.message);
-                if (!messageText) continue;
-
-                const reply = async (text) => {
-                    const sent = await sock.sendMessage(remoteJid, { text }, { quoted: msg });
+            const notifyOwner = async (alertText) => {
+                try {
+                    const targetJid = sock.user?.id ? sock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
+                    const sent = await sock.sendMessage(targetJid, { text: alertText });
                     if (sent?.key?.id) {
                         botSentIds.add(sent.key.id);
                         processedMsgIds.add(sent.key.id);
                     }
-                };
+                } catch (err) {
+                    console.error("❌ Failed to send escalation alert:", err.message);
+                }
+            };
 
-                const notifyOwner = async (alertText) => {
+            // ==================== GROUP CHAT HANDLING ====================
+            if (isGroup) {
+                let groupName = groupNameCache.get(remoteJid);
+                if (!groupName) {
                     try {
-                        const targetJid = sock.user?.id ? sock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
-                        const sent = await sock.sendMessage(targetJid, { text: alertText });
-                        if (sent?.key?.id) {
-                            botSentIds.add(sent.key.id);
-                            processedMsgIds.add(sent.key.id);
-                        }
-                    } catch (err) {
-                        console.error("❌ Failed to send escalation alert:", err.message);
+                        const meta = await sock.groupMetadata(remoteJid);
+                        groupName = meta?.subject || "WhatsApp Group";
+                        groupNameCache.set(remoteJid, groupName);
+                    } catch (_) {
+                        groupName = "WhatsApp Group";
                     }
-                };
+                }
 
-                // ==================== GROUP CHAT HANDLING ====================
-                if (isGroup) {
-                    let groupName = groupNameCache.get(remoteJid);
-                    if (!groupName) {
-                        try {
-                            const meta = await sock.groupMetadata(remoteJid);
-                            groupName = meta?.subject || "WhatsApp Group";
-                            groupNameCache.set(remoteJid, groupName);
-                        } catch (_) {
-                            groupName = "WhatsApp Group";
-                        }
+                const groupRecord = await getChatRecord(remoteJid);
+                let groupHistory = groupRecord.chat_history;
+                const groupOverallInfo = groupRecord.overall_info;
+
+                groupHistory.push({
+                    role: isOwner ? 'boss' : 'user',
+                    sender: senderName,
+                    phone: rawPhone,
+                    content: messageText,
+                    timestamp: new Date().toISOString()
+                });
+                groupHistory = groupHistory.slice(-10);
+
+                if (isOwner) {
+                    const lower = messageText.toLowerCase();
+                    if (lower.includes("don't reply to every") || lower.includes("dont reply to every") || lower.includes("stop replying to all") || lower.includes("reply only when mentioned")) {
+                        groupReplyModes.set(remoteJid, 'mentions_only');
+                        const ack = "Got it, Boss. Replying only to you or when mentioned.";
+                        groupHistory.push({ role: 'assistant', sender: 'Drake', content: ack, timestamp: new Date().toISOString() });
+                        await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
+                        await reply(ack);
+                        continue;
                     }
-
-                    const groupRecord = await getChatRecord(remoteJid);
-                    let groupHistory = groupRecord.chat_history;
-                    const groupOverallInfo = groupRecord.overall_info;
-
-                    groupHistory.push({
-                        role: isOwner ? 'boss' : 'user',
-                        sender: senderName,
-                        phone: rawPhone,
-                        content: messageText,
-                        timestamp: new Date().toISOString()
-                    });
-                    groupHistory = groupHistory.slice(-10);
-
-                    if (isOwner) {
-                        const lower = messageText.toLowerCase();
-                        if (lower.includes("don't reply to every") || lower.includes("dont reply to every") || lower.includes("stop replying to all") || lower.includes("reply only when mentioned")) {
-                            groupReplyModes.set(remoteJid, 'mentions_only');
-                            const ack = "Got it, Boss. Replying only to you or when mentioned.";
-                            groupHistory.push({ role: 'assistant', sender: 'Drake', content: ack, timestamp: new Date().toISOString() });
-                            await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
-                            await reply(ack);
-                            continue;
-                        }
-                        if (lower.includes("reply to all") || lower.includes("reply to everyone")) {
-                            groupReplyModes.set(remoteJid, 'all');
-                            const ack = "Copy that, Boss—active for everyone in this group now.";
-                            groupHistory.push({ role: 'assistant', sender: 'Drake', content: ack, timestamp: new Date().toISOString() });
-                            await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
-                            await reply(ack);
-                            continue;
-                        }
+                    if (lower.includes("reply to all") || lower.includes("reply to everyone")) {
+                        groupReplyModes.set(remoteJid, 'all');
+                        const ack = "Copy that, Boss—active for everyone in this group now.";
+                        groupHistory.push({ role: 'assistant', sender: 'Drake', content: ack, timestamp: new Date().toISOString() });
+                        await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
+                        await reply(ack);
+                        continue;
                     }
+                }
 
-                    const currentGroupMode = groupReplyModes.get(remoteJid) || 'mentions_only';
-                    const botJidNumber = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : "";
-                    const quotedParticipant = msg.message?.extendedTextMessage?.contextInfo?.participant || "";
-                    const isReplyToBot = botJidNumber && quotedParticipant.includes(botJidNumber);
-                    const isMentioned = messageText.toLowerCase().includes('drake') || (botJidNumber && messageText.includes(botJidNumber));
-                    const shouldReplyInGroup = isOwner || currentGroupMode === 'all' || isReplyToBot || isMentioned;
+                const currentGroupMode = groupReplyModes.get(remoteJid) || 'mentions_only';
+                const botJidNumber = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : "";
+                const quotedParticipant = msg.message?.extendedTextMessage?.contextInfo?.participant || "";
+                const isReplyToBot = botJidNumber && quotedParticipant.includes(botJidNumber);
+                const isMentioned = messageText.toLowerCase().includes('drake') || (botJidNumber && messageText.includes(botJidNumber));
+                const shouldReplyInGroup = isOwner || currentGroupMode === 'all' || isReplyToBot || isMentioned;
 
-                    await saveChatRecord(remoteJid, groupName, groupHistory, groupOverallInfo);
-                    appendPermanentFactIfWorthwhile({
-                        recordId: remoteJid,
-                        displayName: groupName,
-                        senderPhone: rawPhone,
-                        senderName,
-                        isGroup: true,
-                        isOwnerSender: isOwner,
-                        latestMsg: messageText,
-                        currentHistory: groupHistory
-                    });
+                await saveChatRecord(remoteJid, groupName, groupHistory, groupOverallInfo);
+                appendPermanentFactIfWorthwhile({
+                    recordId: remoteJid,
+                    displayName: groupName,
+                    senderPhone: rawPhone,
+                    senderName,
+                    isGroup: true,
+                    isOwnerSender: isOwner,
+                    latestMsg: messageText,
+                    currentHistory: groupHistory
+                });
 
-                    if (!shouldReplyInGroup) continue;
+                if (!shouldReplyInGroup) continue;
 
-                    const personalMemory = await getPersonalMemory();
-                    const recent10 = groupHistory.map(m => `[${m.sender} (${m.phone || ''})]: ${m.content}`).join('\n');
+                const personalMemory = await getPersonalMemory();
+                const recent10 = groupHistory.map(m => `[${m.sender} (${m.phone || ''})]: ${m.content}`).join('\n');
 
-                    const groupPrompt = `
+                const groupPrompt = `
 You are Drake, Himnish's AI assistant inside the WhatsApp group "${groupName}".
 Himnish (${OWNER_PHONE}) is your BOSS.
 Core Memory: ${JSON.stringify(personalMemory)}
@@ -686,82 +624,83 @@ ${recent10}
 Latest from ${senderName} (${rawPhone})${isOwner ? " [BOSS]" : ""}: "${messageText}"
 Reply naturally and briefly for a group chat:`;
 
-                    try {
-                        const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: groupPrompt });
-                        const replyText = (res.text || "").trim();
-                        if (replyText) {
-                            groupHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                            await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
-                            await reply(replyText);
-                        }
-                    } catch (e) {
-                        console.error("❌ Group Gemini error:", e.message);
+                try {
+                    const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: groupPrompt });
+                    const replyText = (res.text || "").trim();
+                    if (replyText) {
+                        groupHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
+                        await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
+                        await reply(replyText);
                     }
+                } catch (e) {
+                    console.error("❌ Group Gemini error:", e.message);
+                }
+                continue;
+            }
+
+            // ==================== DIRECT MESSAGE (DM) HANDLING ====================
+            const senderPhone = isSelfDM ? OWNER_PHONE : rawPhone;
+
+            if (isOwner) {
+                const lowerMsg = messageText.trim().toLowerCase();
+                if (lowerMsg.includes('activate business mode')) {
+                    currentOwnerMode = 'business';
+                    await reply("💼 Business Mode Activated. Drop rules, pricing, or escalation triggers.");
+                    continue;
+                }
+                if (lowerMsg.includes('deactivate business mode')) {
+                    currentOwnerMode = 'personal';
+                    await reply("👤 Personal Mode Activated.");
+                    continue;
+                }
+            }
+
+            const record = await getChatRecord(senderPhone);
+            let userHistory = record.chat_history;
+            let overallInfo = record.overall_info;
+
+            // ==================== OWNER DM (LIGHTS + SCHEDULES + PRESETS + ANALYST) ====================
+            if (isOwner) {
+                const personalMemory = await getPersonalMemory();
+
+                if (currentOwnerMode === 'business') {
+                    const businessMemory = await getBusinessMemory();
+                    let instruction = messageText.trim().replace(/^!train\s*/i, '');
+                    if (!Array.isArray(businessMemory.owner_instructions)) businessMemory.owner_instructions = [];
+                    businessMemory.owner_instructions.push(instruction);
+                    const saved = await saveBusinessMemory(businessMemory);
+
+                    let replyText = saved
+                        ? `👑 Saved to \`business_instructions\` (${businessMemory.owner_instructions.length} rules).`
+                        : `⚠️ Failed saving to \`business_instructions\`.`;
+
+                    try {
+                        const bizPrompt = `You are Drake, Himnish's co-founder/AI brain for BOMBEAT. Himnish added this rule: "${instruction}". Give a quick, sharp 2-line take on it.`;
+                        const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: bizPrompt });
+                        if (res.text) replyText = `${replyText}\n\n${res.text.trim()}`;
+                    } catch (_) {}
+
+                    userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
+                    userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
+                    await saveChatRecord(senderPhone, senderName, userHistory.slice(-10), overallInfo);
+                    await reply(replyText);
                     continue;
                 }
 
-                // ==================== DIRECT MESSAGE (DM) HANDLING ====================
-                const senderPhone = isSelfDM ? OWNER_PHONE : rawPhone;
+                // Personal Mode with Structured Action Router (Lights, Presets, Schedules, Memory, Analysis, Chat)
+                const allRows = await getAllChatsForAnalysis();
+                const otherRows = allRows.filter(r => !String(r.phone_number).includes(OWNER_PHONE));
+                const activeSchedules = await getActiveSchedules();
+                const nowIso = new Date().toISOString();
+                const nowIst = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+                const recent10 = userHistory.slice(-10).map(m => `${m.role}: ${m.content}`).join('\n');
 
-                if (isOwner) {
-                    const lowerMsg = messageText.trim().toLowerCase();
-                    if (lowerMsg.includes('activate business mode')) {
-                        currentOwnerMode = 'business';
-                        await reply("💼 Business Mode Activated. Drop rules, pricing, or escalation triggers.");
-                        continue;
-                    }
-                    if (lowerMsg.includes('deactivate business mode')) {
-                        currentOwnerMode = 'personal';
-                        await reply("👤 Personal Mode Activated.");
-                        continue;
-                    }
-                }
+                const compactChatsDump = otherRows.map(r => {
+                    const msgs = (r.chat_history || []).slice(-10).map(m => `  [${m.timestamp}] ${m.sender || m.role}: ${m.content}`).join('\n');
+                    return `Chat: ${r.sender_name || 'Unknown'} (${r.phone_number}) | Updated: ${r.updated_at}\nSaved Facts:\n${r.overall_info || 'None'}\nLast 10:\n${msgs}`;
+                }).join('\n\n');
 
-                const record = await getChatRecord(senderPhone);
-                let userHistory = record.chat_history;
-                let overallInfo = record.overall_info;
-
-                // ==================== OWNER DM ====================
-                if (isOwner) {
-                    const personalMemory = await getPersonalMemory();
-
-                    if (currentOwnerMode === 'business') {
-                        const businessMemory = await getBusinessMemory();
-                        let instruction = messageText.trim().replace(/^!train\s*/i, '');
-                        if (!Array.isArray(businessMemory.owner_instructions)) businessMemory.owner_instructions = [];
-                        businessMemory.owner_instructions.push(instruction);
-                        const saved = await saveBusinessMemory(businessMemory);
-
-                        let replyText = saved
-                            ? `👑 Saved to \`business_instructions\` (${businessMemory.owner_instructions.length} rules).`
-                            : `⚠️ Failed saving to \`business_instructions\`.`;
-
-                        try {
-                            const bizPrompt = `You are Drake, Himnish's co-founder/AI brain for BOMBEAT. Himnish added this rule: "${instruction}". Give a quick, sharp 2-line take on it.`;
-                            const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: bizPrompt });
-                            if (res.text) replyText = `${replyText}\n\n${res.text.trim()}`;
-                        } catch (_) {}
-
-                        userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
-                        userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                        await saveChatRecord(senderPhone, senderName, userHistory.slice(-10), overallInfo);
-                        await reply(replyText);
-                        continue;
-                    }
-
-                    const allRows = await getAllChatsForAnalysis();
-                    const otherRows = allRows.filter(r => !String(r.phone_number).includes(OWNER_PHONE));
-                    const activeSchedules = await getActiveSchedules();
-                    const nowIso = new Date().toISOString();
-                    const nowIst = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
-                    const recent10 = userHistory.slice(-10).map(m => `${m.role}: ${m.content}`).join('\n');
-
-                    const compactChatsDump = otherRows.map(r => {
-                        const msgs = (r.chat_history || []).slice(-10).map(m => `  [${m.timestamp}] ${m.sender || m.role}: ${m.content}`).join('\n');
-                        return `Chat: ${r.sender_name || 'Unknown'} (${r.phone_number}) | Updated: ${r.updated_at}\nSaved Facts:\n${r.overall_info || 'None'}\nLast 10:\n${msgs}`;
-                    }).join('\n\n');
-
-                    const ownerBrainPrompt = `
+                const ownerBrainPrompt = `
 You are Drake, Himnish's personal AI assistant, smart-room controller, and scheduler.
 Current UTC ISO Time: ${nowIso}
 Current IST Time (Asia/Kolkata, UTC+05:30): ${nowIst}
@@ -769,7 +708,7 @@ MQTT Connection Status: ${mqttConnected ? "CONNECTED" : "DISCONNECTED"} | Hub Te
 
 HARDWARE & LIGHTS SPECS:
 - "all": Master all lights ("ON" or "OFF", optional hex for CLK).
-- "clk" (also called CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors.
+- "clk" (also called CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors (e.g. "#FF0000" red, "#0000FF" blue, "#800080" purple, "#FF6400" orange, "#FFFFFF" white, "#D90429" crimson).
 - "gatt" (also called GATT--DEMO / neon light): Binary "ON" or "OFF" only (no colors).
 - Saved Light Presets in Memory: ${JSON.stringify(personalMemory.light_presets || {})}
 
@@ -795,7 +734,7 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
     "preset_name": "name if applying a saved preset, else null"
   },
   "save_preset": null OR {
-    "name": "lowercase preset name",
+    "name": "lowercase preset name (e.g. chill, gaming, studio, red mode)",
     "clk_state": "ON" | "OFF",
     "clk_hex": "#RRGGBB or null",
     "gatt_state": "ON" | "OFF"
@@ -814,106 +753,112 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
 }
 `;
 
-                    let replyText = "";
+                let replyText = "";
+                try {
+                    const res = await ai.models.generateContent({
+                        model: 'gemini-3.5-flash-lite',
+                        contents: ownerBrainPrompt
+                    });
+
+                    let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                    let parsed = null;
                     try {
-                        const res = await ai.models.generateContent({
-                            model: 'gemini-3.5-flash-lite',
-                            contents: ownerBrainPrompt
-                        });
-
-                        let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-                        let parsed = null;
-                        try {
-                            parsed = JSON.parse(raw);
-                        } catch (_) {
-                            replyText = raw;
-                        }
-
-                        if (parsed) {
-                            replyText = parsed.reply || "Done, Boss.";
-
-                            if (parsed.save_preset && parsed.save_preset.name) {
-                                const pName = parsed.save_preset.name.toLowerCase().trim();
-                                personalMemory.light_presets[pName] = {
-                                    clk_state: parsed.save_preset.clk_state || "ON",
-                                    clk_hex: parsed.save_preset.clk_hex || null,
-                                    gatt_state: parsed.save_preset.gatt_state || "ON"
-                                };
-                                await savePersonalMemory(personalMemory);
-                            }
-
-                            if (parsed.save_memory) {
-                                personalMemory.core_memories.push({
-                                    memory: parsed.save_memory,
-                                    timestamp: new Date().toISOString()
-                                });
-                                await savePersonalMemory(personalMemory);
-                            }
-
-                            if (parsed.light_cmd) {
-                                if (parsed.light_cmd.target === 'preset' && parsed.light_cmd.preset_name) {
-                                    const pData = personalMemory.light_presets[parsed.light_cmd.preset_name.toLowerCase().trim()];
-                                    if (pData) parsed.light_cmd.preset_data = pData;
-                                }
-                                const ok = executeLightCommand(parsed.light_cmd);
-                                if (!ok) {
-                                    replyText += "\n⚠️ (MQTT broker isn't connected right now—check Render logs.)";
-                                }
-                            }
-
-                            if (parsed.schedule_action) {
-                                const sa = parsed.schedule_action;
-                                if (sa.operation === 'create' && sa.run_at_iso) {
-                                    let schedPayload = sa.action_type === 'light' ? (sa.light_payload || {}) : (sa.msg_payload || {});
-                                    if (sa.action_type === 'light' && schedPayload.target === 'preset' && schedPayload.preset_name) {
-                                        schedPayload.preset_data = personalMemory.light_presets[schedPayload.preset_name.toLowerCase().trim()] || null;
-                                    }
-                                    await createScheduleItem({
-                                        title: sa.title || "Scheduled Task",
-                                        action_type: sa.action_type || 'light',
-                                        payload: schedPayload,
-                                        run_at: sa.run_at_iso,
-                                        recurrence: sa.recurrence || 'once'
-                                    });
-                                } else if (sa.operation === 'cancel') {
-                                    await cancelSchedules(sa.cancel_keyword || 'all');
-                                }
-                            }
-                        }
-                    } catch (e) {
-                        console.error("❌ Owner brain error:", e.message);
-                        continue;
+                        parsed = JSON.parse(raw);
+                    } catch (_) {
+                        replyText = raw;
                     }
 
-                    if (!replyText) continue;
+                    if (parsed) {
+                        replyText = parsed.reply || "Done, Boss.";
 
-                    userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
-                    userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                    userHistory = userHistory.slice(-10);
+                        // 1. Save Light Preset if requested
+                        if (parsed.save_preset && parsed.save_preset.name) {
+                            const pName = parsed.save_preset.name.toLowerCase().trim();
+                            personalMemory.light_presets[pName] = {
+                                clk_state: parsed.save_preset.clk_state || "ON",
+                                clk_hex: parsed.save_preset.clk_hex || null,
+                                gatt_state: parsed.save_preset.gatt_state || "ON"
+                            };
+                            await savePersonalMemory(personalMemory);
+                        }
 
-                    await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
-                    await reply(replyText);
+                        // 2. Save Core Memory if requested
+                        if (parsed.save_memory) {
+                            personalMemory.core_memories.push({
+                                memory: parsed.save_memory,
+                                timestamp: new Date().toISOString()
+                            });
+                            await savePersonalMemory(personalMemory);
+                        }
 
-                    appendPermanentFactIfWorthwhile({
-                        recordId: senderPhone,
-                        displayName: senderName,
-                        senderPhone,
-                        senderName,
-                        isGroup: false,
-                        isOwnerSender: true,
-                        latestMsg: messageText,
-                        currentHistory: userHistory
-                    });
+                        // 3. Execute Immediate Light Command
+                        if (parsed.light_cmd) {
+                            if (parsed.light_cmd.target === 'preset' && parsed.light_cmd.preset_name) {
+                                const pData = personalMemory.light_presets[parsed.light_cmd.preset_name.toLowerCase().trim()];
+                                if (pData) {
+                                    parsed.light_cmd.preset_data = pData;
+                                }
+                            }
+                            const ok = executeLightCommand(parsed.light_cmd);
+                            if (!ok) {
+                                replyText += "\n⚠️ (MQTT broker isn't connected right now—check Render logs.)";
+                            }
+                        }
+
+                        // 4. Handle Schedule Creation / Cancellation
+                        if (parsed.schedule_action) {
+                            const sa = parsed.schedule_action;
+                            if (sa.operation === 'create' && sa.run_at_iso) {
+                                let schedPayload = sa.action_type === 'light' ? (sa.light_payload || {}) : (sa.msg_payload || {});
+                                if (sa.action_type === 'light' && schedPayload.target === 'preset' && schedPayload.preset_name) {
+                                    schedPayload.preset_data = personalMemory.light_presets[schedPayload.preset_name.toLowerCase().trim()] || null;
+                                }
+                                await createScheduleItem({
+                                    title: sa.title || "Scheduled Task",
+                                    action_type: sa.action_type || 'light',
+                                    payload: schedPayload,
+                                    run_at: sa.run_at_iso,
+                                    recurrence: sa.recurrence || 'once'
+                                });
+                            } else if (sa.operation === 'cancel') {
+                                await cancelSchedules(sa.cancel_keyword || 'all');
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.error("❌ Owner brain error:", e.message);
                     continue;
                 }
 
-                // ==================== CLIENT DM ====================
-                const businessMemory = await getBusinessMemory();
-                const personalMemory = await getPersonalMemory();
-                const learnedRules = (businessMemory.owner_instructions || []).map(r => `- ${r}`).join('\n');
-                const recent10 = userHistory.slice(-10).map(m => `${m.role} (${m.sender || senderName}): ${m.content}`).join('\n');
+                if (!replyText) continue;
 
-                const clientPrompt = `
+                userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
+                userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
+                userHistory = userHistory.slice(-10);
+
+                await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
+                await reply(replyText);
+
+                appendPermanentFactIfWorthwhile({
+                    recordId: senderPhone,
+                    displayName: senderName,
+                    senderPhone,
+                    senderName,
+                    isGroup: false,
+                    isOwnerSender: true,
+                    latestMsg: messageText,
+                    currentHistory: userHistory
+                });
+                continue;
+            }
+
+            // ==================== CLIENT DM ====================
+            const businessMemory = await getBusinessMemory();
+            const personalMemory = await getPersonalMemory();
+            const learnedRules = (businessMemory.owner_instructions || []).map(r => `- ${r}`).join('\n');
+            const recent10 = userHistory.slice(-10).map(m => `${m.role} (${m.sender || senderName}): ${m.content}`).join('\n');
+
+            const clientPrompt = `
 You are Drake, the AI assistant for BOMBEAT (live music & event booking in Mumbai).
 Personal identity context: ${JSON.stringify(personalMemory.core_memories || [])}
 Client Name: ${senderName} (${senderPhone})
@@ -939,62 +884,55 @@ Respond ONLY with raw JSON:
 }
 `;
 
-                let replyText = "";
-                let shouldEscalate = false;
-                let ownerAlert = "";
+            let replyText = "";
+            let shouldEscalate = false;
+            let ownerAlert = "";
 
-                try {
-                    const res = await ai.models.generateContent({
-                        model: 'gemini-3.5-flash-lite',
-                        contents: clientPrompt
-                    });
-
-                    let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-                    try {
-                        const parsed = JSON.parse(raw);
-                        replyText = parsed.reply_to_client || raw;
-                        shouldEscalate = Boolean(parsed.escalate_to_owner);
-                        ownerAlert = parsed.owner_alert || "";
-                    } catch (_) {
-                        replyText = raw;
-                    }
-                } catch (e) {
-                    console.error("❌ Client Gemini error:", e.message);
-                    continue;
-                }
-
-                if (!replyText) continue;
-
-                userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
-                userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                userHistory = userHistory.slice(-10);
-
-                await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
-                await reply(replyText);
-
-                appendPermanentFactIfWorthwhile({
-                    recordId: senderPhone,
-                    displayName: senderName,
-                    senderPhone,
-                    senderName,
-                    isGroup: false,
-                    isOwnerSender: false,
-                    latestMsg: messageText,
-                    currentHistory: userHistory
+            try {
+                const res = await ai.models.generateContent({
+                    model: 'gemini-3.5-flash-lite',
+                    contents: clientPrompt
                 });
 
-                if (shouldEscalate && ownerAlert) {
-                    await notifyOwner(`🚨 *BOMBEAT Check-In*\n*Client:* ${senderName} (${senderPhone})\n*Said:* "${messageText}"\n*Drake asks:* ${ownerAlert}`);
+                let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                try {
+                    const parsed = JSON.parse(raw);
+                    replyText = parsed.reply_to_client || raw;
+                    shouldEscalate = Boolean(parsed.escalate_to_owner);
+                    ownerAlert = parsed.owner_alert || "";
+                } catch (_) {
+                    replyText = raw;
                 }
+            } catch (e) {
+                console.error("❌ Client Gemini error:", e.message);
+                continue;
             }
-        });
-    } catch (err) {
-        isStartingWa = false;
-        console.error("❌ startDrake fatal error:", err.message);
-        setTimeout(() => startDrake(), 6000);
-    }
+
+            if (!replyText) continue;
+
+            userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
+            userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
+            userHistory = userHistory.slice(-10);
+
+            await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
+            await reply(replyText);
+
+            appendPermanentFactIfWorthwhile({
+                recordId: senderPhone,
+                displayName: senderName,
+                senderPhone,
+                senderName,
+                isGroup: false,
+                isOwnerSender: false,
+                latestMsg: messageText,
+                currentHistory: userHistory
+            });
+
+            if (shouldEscalate && ownerAlert) {
+                await notifyOwner(`🚨 *BOMBEAT Check-In*\n*Client:* ${senderName} (${senderPhone})\n*Said:* "${messageText}"\n*Drake asks:* ${ownerAlert}`);
+            }
+        }
+    });
 }
 
-// Wipe any old auth state on boot so a fresh QR handshake starts cleanly
-nukeAuthFolder();
 startDrake();
