@@ -439,6 +439,9 @@ async function startDrake(forceFreshAuth = false) {
     isStartingSocket = true;
 
     try {
+        const baileysPkg = require('baileys');
+        const { fetchLatestBaileysVersion } = baileysPkg;
+
         const authDir = path.join(__dirname, 'auth_info_baileys');
         if (forceFreshAuth && fs.existsSync(authDir)) {
             fs.rmSync(authDir, { recursive: true, force: true });
@@ -446,11 +449,25 @@ async function startDrake(forceFreshAuth = false) {
 
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
+        let waVersion;
+        if (typeof fetchLatestBaileysVersion === 'function') {
+            try {
+                const latest = await fetchLatestBaileysVersion();
+                waVersion = latest?.version;
+                console.log('📱 Using WhatsApp Web version:', waVersion);
+            } catch (vErr) {
+                console.log('⚠️ Could not fetch latest WA version, using default:', vErr.message);
+            }
+        }
+
         const sock = makeWASocket({
+            ...(waVersion ? { version: waVersion } : {}),
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.ubuntu('Chrome'),
-            printQRInTerminal: false
+            browser: Browsers.macOS('Desktop'),
+            printQRInTerminal: false,
+            connectTimeoutMs: 20000,
+            defaultQueryTimeoutMs: 20000
         });
         activeSock = sock;
 
@@ -467,12 +484,14 @@ async function startDrake(forceFreshAuth = false) {
                 isConnected = false;
                 const statusCode = (lastDisconnect?.error instanceof Boom)
                     ? lastDisconnect.error.output.statusCode
-                    : 0;
+                    : (lastDisconnect?.error?.output?.statusCode || 0);
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`⚠️ Connection closed (code: ${statusCode}). Reconnect: ${shouldReconnect}`);
                 isStartingSocket = false;
+
                 if (shouldReconnect) {
-                    setTimeout(() => startDrake(false), 2000);
+                    const delayMs = statusCode === 405 ? 10000 : 3000;
+                    setTimeout(() => startDrake(false), delayMs);
                 } else {
                     latestQR = "";
                 }
@@ -484,6 +503,7 @@ async function startDrake(forceFreshAuth = false) {
             }
         });
 
+        // Keep your existing sock.ev.on('messages.upsert', ...) handler right here below
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify') return;
 
