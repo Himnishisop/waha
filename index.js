@@ -1,4 +1,10 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers } = require('baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    Browsers,
+    fetchLatestBaileysVersion
+} = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const express = require('express');
@@ -131,6 +137,7 @@ const OWNER_JID = `91${OWNER_PHONE}@s.whatsapp.net`;
 let currentOwnerMode = 'personal';
 let activeSock = null;
 let isStartingSocket = false;
+let socketGeneration = 0;
 const botSentIds = new Set();
 const processedMsgIds = new Set();
 const groupReplyModes = new Map();
@@ -434,17 +441,12 @@ Instructions:
 }
 
 // --- WHATSAPP SOCKET CONNECTION ---
-let socketGeneration = 0;
-
 async function startDrake(forceFreshAuth = false) {
     if (isStartingSocket) return;
     isStartingSocket = true;
     const myGen = ++socketGeneration;
 
     try {
-        const baileysPkg = require('baileys');
-        const { fetchLatestBaileysVersion } = baileysPkg;
-
         const authDir = path.join(__dirname, 'auth_info_baileys');
         if (forceFreshAuth && fs.existsSync(authDir)) {
             fs.rmSync(authDir, { recursive: true, force: true });
@@ -480,7 +482,7 @@ async function startDrake(forceFreshAuth = false) {
             ...(waVersion ? { version: waVersion } : {}),
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.ubuntu('Chrome'),
+            browser: Browsers.appropriate('Desktop'),
             printQRInTerminal: false,
             connectTimeoutMs: 25000,
             defaultQueryTimeoutMs: 25000
@@ -523,7 +525,6 @@ async function startDrake(forceFreshAuth = false) {
             }
         });
 
-        // Keep your existing sock.ev.on('messages.upsert', ...) listener right below here
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify') return;
 
