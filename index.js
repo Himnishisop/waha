@@ -434,9 +434,12 @@ Instructions:
 }
 
 // --- WHATSAPP SOCKET CONNECTION ---
+let socketGeneration = 0;
+
 async function startDrake(forceFreshAuth = false) {
     if (isStartingSocket) return;
     isStartingSocket = true;
+    const myGen = ++socketGeneration;
 
     try {
         const baileysPkg = require('baileys');
@@ -447,7 +450,20 @@ async function startDrake(forceFreshAuth = false) {
             fs.rmSync(authDir, { recursive: true, force: true });
         }
 
+        if (activeSock) {
+            try {
+                activeSock.ev.removeAllListeners('connection.update');
+                activeSock.ev.removeAllListeners('messages.upsert');
+                activeSock.end(undefined);
+            } catch (_) {}
+            activeSock = null;
+        }
+
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
+        if (myGen !== socketGeneration) {
+            isStartingSocket = false;
+            return;
+        }
 
         let waVersion;
         if (typeof fetchLatestBaileysVersion === 'function') {
@@ -464,16 +480,18 @@ async function startDrake(forceFreshAuth = false) {
             ...(waVersion ? { version: waVersion } : {}),
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.macOS('Desktop'),
+            browser: Browsers.ubuntu('Chrome'),
             printQRInTerminal: false,
-            connectTimeoutMs: 20000,
-            defaultQueryTimeoutMs: 20000
+            connectTimeoutMs: 25000,
+            defaultQueryTimeoutMs: 25000
         });
         activeSock = sock;
 
         sock.ev.on('creds.update', saveCreds);
 
         sock.ev.on('connection.update', (update) => {
+            if (myGen !== socketGeneration) return;
+
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
                 latestQR = qr;
@@ -482,16 +500,18 @@ async function startDrake(forceFreshAuth = false) {
             }
             if (connection === 'close') {
                 isConnected = false;
+                isStartingSocket = false;
                 const statusCode = (lastDisconnect?.error instanceof Boom)
                     ? lastDisconnect.error.output.statusCode
                     : (lastDisconnect?.error?.output?.statusCode || 0);
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`⚠️ Connection closed (code: ${statusCode}). Reconnect: ${shouldReconnect}`);
-                isStartingSocket = false;
 
                 if (shouldReconnect) {
-                    const delayMs = statusCode === 405 ? 10000 : 3000;
-                    setTimeout(() => startDrake(false), delayMs);
+                    const delayMs = statusCode === 428 ? 8000 : (statusCode === 405 ? 10000 : 3000);
+                    setTimeout(() => {
+                        if (myGen === socketGeneration) startDrake(false);
+                    }, delayMs);
                 } else {
                     latestQR = "";
                 }
@@ -503,7 +523,7 @@ async function startDrake(forceFreshAuth = false) {
             }
         });
 
-        // Keep your existing sock.ev.on('messages.upsert', ...) handler right here below
+        // Keep your existing sock.ev.on('messages.upsert', ...) listener right below here
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify') return;
 
