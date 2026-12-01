@@ -1,4 +1,10 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers } = require('baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    Browsers,
+    fetchLatestBaileysVersion
+} = require('baileys');
 const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const express = require('express');
@@ -14,6 +20,7 @@ const PORT = process.env.PORT || 8000;
 let latestQR = "";
 let isConnected = false;
 let isStartingWa = false;
+let code405Count = 0;
 
 // 2. MQTT Setup (WSS TLS on Port 8884 matching your Hub settings)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -142,11 +149,11 @@ app.get('/', (req, res) => {
     `);
 });
 
-// Quick helper route to wipe stale WA session and force a fresh QR
-app.get('/reset-wa', async (req, res) => {
+app.get('/reset-wa', (req, res) => {
     latestQR = "";
     isConnected = false;
     isStartingWa = false;
+    code405Count = 0;
     try {
         fs.rmSync('auth_info_baileys', { recursive: true, force: true });
     } catch (_) {}
@@ -466,11 +473,20 @@ async function startDrake() {
         console.log("🔄 Initializing WhatsApp socket...");
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
+        let version;
+        try {
+            const latest = await fetchLatestBaileysVersion();
+            version = latest?.version;
+        } catch (_) {}
+
         const sock = makeWASocket({
+            ...(version ? { version } : {}),
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.ubuntu('Chrome'),
-            printQRInTerminal: false
+            browser: Browsers.macOS('Desktop'),
+            printQRInTerminal: false,
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000
         });
         activeSock = sock;
         isStartingWa = false;
@@ -480,6 +496,7 @@ async function startDrake() {
         sock.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
+                code405Count = 0;
                 latestQR = qr;
                 isConnected = false;
                 console.log('📱 QR code ready! Open https://drakewaha.onrender.com to scan.');
@@ -489,16 +506,31 @@ async function startDrake() {
                 const statusCode = (lastDisconnect?.error instanceof Boom)
                     ? lastDisconnect.error.output.statusCode
                     : 0;
+
+                if (statusCode === 405) {
+                    code405Count += 1;
+                    console.error(`❌ WA 405 handshake rejected (attempt ${code405Count}).`);
+                    if (code405Count >= 2) {
+                        try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
+                        latestQR = "";
+                    }
+                    const backoffMs = Math.min(30000, 8000 * code405Count);
+                    setTimeout(() => startDrake(), backoffMs);
+                    return;
+                }
+
+                code405Count = 0;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`⚠️ WA connection closed (code: ${statusCode}). Reconnect: ${shouldReconnect}`);
                 if (shouldReconnect) {
-                    setTimeout(() => startDrake(), 2500);
+                    setTimeout(() => startDrake(), 3000);
                 } else {
                     latestQR = "";
                     try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
-                    setTimeout(() => startDrake(), 1500);
+                    setTimeout(() => startDrake(), 2000);
                 }
             } else if (connection === 'open') {
+                code405Count = 0;
                 latestQR = "";
                 isConnected = true;
                 console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory) is online!');
