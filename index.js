@@ -9,6 +9,7 @@ const pino = require('pino');
 const express = require('express');
 const mqtt = require('mqtt');
 const fs = require('fs');
+const path = require('path');
 const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
@@ -16,10 +17,23 @@ require('dotenv').config();
 // 1. Express Server (Live QR + Render 24/7 Keep-Alive)
 const app = express();
 const PORT = process.env.PORT || 8000;
+const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
+
 let latestQR = "";
 let isConnected = false;
 let isStartingWa = false;
 let waRetryCount = 0;
+
+function nukeAuthFolder() {
+    try {
+        if (fs.existsSync(AUTH_DIR)) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+            console.log("🧹 Wiped auth_info_baileys folder cleanly.");
+        }
+    } catch (e) {
+        console.error("⚠️ Failed wiping auth folder:", e.message);
+    }
+}
 
 // 2. MQTT Setup (WSS TLS on Port 8884 matching your Hub settings)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -131,8 +145,8 @@ app.get('/', (req, res) => {
     }
     if (!latestQR) {
         return res.send(`
-            <h2>⏳ Generating WhatsApp QR code... Refreshing every 3 seconds.</h2>
-            <p><a href="/reset-wa">Force Fresh QR (Reset WA Session)</a></p>
+            <h2>⏳ Waiting for WhatsApp QR code... Refreshing every 3 seconds.</h2>
+            <p><a href="/reset-wa">Force Fresh QR (Wipe Auth)</a></p>
             <script>setTimeout(()=>location.reload(), 3000)</script>
         `);
     }
@@ -142,7 +156,7 @@ app.get('/', (req, res) => {
             <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
             <img src="${qrImgUrl}" style="border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" />
             <p>Page auto-refreshes every 15 seconds.</p>
-            <p><a href="/reset-wa">Need a new QR? Reset WA Session</a></p>
+            <p><a href="/reset-wa">Need a new QR? Wipe Auth</a></p>
             <script>setTimeout(()=>location.reload(), 15000)</script>
         </div>
     `);
@@ -153,11 +167,9 @@ app.get('/reset-wa', (req, res) => {
     isConnected = false;
     isStartingWa = false;
     waRetryCount = 0;
-    try {
-        fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-    } catch (_) {}
-    startDrake();
-    res.send('<h2>🔄 Resetting WhatsApp session for a fresh QR...</h2><script>setTimeout(()=>location.href="/", 3000)</script>');
+    nukeAuthFolder();
+    setTimeout(() => startDrake(), 1000);
+    res.send('<h2>🔄 Auth wiped & restarting WhatsApp socket...</h2><script>setTimeout(()=>location.href="/", 3000)</script>');
 });
 
 app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${PORT}`));
@@ -470,17 +482,16 @@ async function startDrake() {
 
     try {
         console.log("🔄 Initializing WhatsApp socket...");
-        const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
         const sock = makeWASocket({
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.ubuntu('Chrome'),
+            browser: Browsers.windows('Desktop'),
             markOnlineOnConnect: false,
             printQRInTerminal: false,
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000,
-            retryRequestDelayMs: 2500
+            defaultQueryTimeoutMs: 60000
         });
         activeSock = sock;
         isStartingWa = false;
@@ -504,22 +515,22 @@ async function startDrake() {
                 waRetryCount += 1;
                 console.log(`⚠️ WA connection closed (code: ${statusCode}, attempt: ${waRetryCount}).`);
 
-                if (statusCode === DisconnectReason.loggedOut) {
+                if (statusCode === DisconnectReason.loggedOut || statusCode === 405) {
                     latestQR = "";
-                    waRetryCount = 0;
-                    try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
-                    setTimeout(() => startDrake(), 3000);
+                    nukeAuthFolder();
+                    const delayMs = Math.min(30000, 10000 * waRetryCount);
+                    setTimeout(() => {
+                        isStartingWa = false;
+                        startDrake();
+                    }, delayMs);
                     return;
                 }
 
-                if (statusCode === 405 && waRetryCount >= 2) {
-                    latestQR = "";
-                    try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
-                }
-
-                // Back off gradually so Render/WhatsApp never drops mid-handshake
-                const delayMs = Math.min(30000, 6000 * waRetryCount);
-                setTimeout(() => startDrake(), delayMs);
+                const delayMs = Math.min(20000, 5000 * waRetryCount);
+                setTimeout(() => {
+                    isStartingWa = false;
+                    startDrake();
+                }, delayMs);
             } else if (connection === 'open') {
                 waRetryCount = 0;
                 latestQR = "";
@@ -984,4 +995,6 @@ Respond ONLY with raw JSON:
     }
 }
 
+// Wipe any old auth state on boot so a fresh QR handshake starts cleanly
+nukeAuthFolder();
 startDrake();
