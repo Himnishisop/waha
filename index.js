@@ -2,8 +2,7 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    Browsers,
-    fetchLatestBaileysVersion
+    Browsers
 } = require('baileys');
 const { Boom } = require('@hapi/boom');
 const pino = require('pino');
@@ -20,7 +19,7 @@ const PORT = process.env.PORT || 8000;
 let latestQR = "";
 let isConnected = false;
 let isStartingWa = false;
-let code405Count = 0;
+let waRetryCount = 0;
 
 // 2. MQTT Setup (WSS TLS on Port 8884 matching your Hub settings)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -132,7 +131,7 @@ app.get('/', (req, res) => {
     }
     if (!latestQR) {
         return res.send(`
-            <h2>⏳ Waiting for WhatsApp QR code... Refreshing every 3 seconds.</h2>
+            <h2>⏳ Generating WhatsApp QR code... Refreshing every 3 seconds.</h2>
             <p><a href="/reset-wa">Force Fresh QR (Reset WA Session)</a></p>
             <script>setTimeout(()=>location.reload(), 3000)</script>
         `);
@@ -153,7 +152,7 @@ app.get('/reset-wa', (req, res) => {
     latestQR = "";
     isConnected = false;
     isStartingWa = false;
-    code405Count = 0;
+    waRetryCount = 0;
     try {
         fs.rmSync('auth_info_baileys', { recursive: true, force: true });
     } catch (_) {}
@@ -473,20 +472,15 @@ async function startDrake() {
         console.log("🔄 Initializing WhatsApp socket...");
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
-        let version;
-        try {
-            const latest = await fetchLatestBaileysVersion();
-            version = latest?.version;
-        } catch (_) {}
-
         const sock = makeWASocket({
-            ...(version ? { version } : {}),
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: Browsers.macOS('Desktop'),
+            browser: Browsers.ubuntu('Chrome'),
+            markOnlineOnConnect: false,
             printQRInTerminal: false,
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000
+            defaultQueryTimeoutMs: 60000,
+            retryRequestDelayMs: 2500
         });
         activeSock = sock;
         isStartingWa = false;
@@ -496,7 +490,7 @@ async function startDrake() {
         sock.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
-                code405Count = 0;
+                waRetryCount = 0;
                 latestQR = qr;
                 isConnected = false;
                 console.log('📱 QR code ready! Open https://drakewaha.onrender.com to scan.');
@@ -507,30 +501,27 @@ async function startDrake() {
                     ? lastDisconnect.error.output.statusCode
                     : 0;
 
-                if (statusCode === 405) {
-                    code405Count += 1;
-                    console.error(`❌ WA 405 handshake rejected (attempt ${code405Count}).`);
-                    if (code405Count >= 2) {
-                        try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
-                        latestQR = "";
-                    }
-                    const backoffMs = Math.min(30000, 8000 * code405Count);
-                    setTimeout(() => startDrake(), backoffMs);
+                waRetryCount += 1;
+                console.log(`⚠️ WA connection closed (code: ${statusCode}, attempt: ${waRetryCount}).`);
+
+                if (statusCode === DisconnectReason.loggedOut) {
+                    latestQR = "";
+                    waRetryCount = 0;
+                    try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
+                    setTimeout(() => startDrake(), 3000);
                     return;
                 }
 
-                code405Count = 0;
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-                console.log(`⚠️ WA connection closed (code: ${statusCode}). Reconnect: ${shouldReconnect}`);
-                if (shouldReconnect) {
-                    setTimeout(() => startDrake(), 3000);
-                } else {
+                if (statusCode === 405 && waRetryCount >= 2) {
                     latestQR = "";
                     try { fs.rmSync('auth_info_baileys', { recursive: true, force: true }); } catch (_) {}
-                    setTimeout(() => startDrake(), 2000);
                 }
+
+                // Back off gradually so Render/WhatsApp never drops mid-handshake
+                const delayMs = Math.min(30000, 6000 * waRetryCount);
+                setTimeout(() => startDrake(), delayMs);
             } else if (connection === 'open') {
-                code405Count = 0;
+                waRetryCount = 0;
                 latestQR = "";
                 isConnected = true;
                 console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory) is online!');
@@ -989,7 +980,7 @@ Respond ONLY with raw JSON:
     } catch (err) {
         isStartingWa = false;
         console.error("❌ startDrake fatal error:", err.message);
-        setTimeout(() => startDrake(), 3000);
+        setTimeout(() => startDrake(), 6000);
     }
 }
 
