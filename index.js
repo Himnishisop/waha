@@ -14,10 +14,17 @@ const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
-// 1. Express + HTTP + WebSocket Server
+const GEMINI_TIMEOUT_MS = 120000;
+const GEMINI_MODEL = 'gemini-3.5-flash';
+
+// 1. Express + HTTP + WebSocket Server (Live QR + Render 24/7 Keep-Alive + ESP32 WS/PCM)
 const app = express();
 app.use(express.json());
 const server = http.createServer(app);
+server.setTimeout(GEMINI_TIMEOUT_MS);
+server.keepAliveTimeout = GEMINI_TIMEOUT_MS;
+server.headersTimeout = GEMINI_TIMEOUT_MS + 5000;
+
 const wss = new WebSocketServer({ server });
 
 const PORT = process.env.PORT || 8000;
@@ -96,7 +103,9 @@ function executeLightCommand(cmd) {
     }
 
     if (target === 'clk') {
-        if (state === 'OFF') return publishMqtt('clk', 'OFF');
+        if (state === 'OFF') {
+            return publishMqtt('clk', 'OFF');
+        }
         if (hex) {
             publishMqtt('clk', 'ON');
             setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 350);
@@ -128,14 +137,65 @@ function executeLightCommand(cmd) {
     return false;
 }
 
-// 3. Initialize Gemini & Supabase
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+// 3. Initialize Gemini (120s timeout + streaming helper) & Supabase
+const ai = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: {
+        timeout: GEMINI_TIMEOUT_MS
+    }
+});
+
+async function generateDrakeStreamText(prompt, onChunk = null, model = GEMINI_MODEL) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+    let fullText = "";
+    try {
+        const stream = await ai.models.generateContentStream({
+            model,
+            contents: prompt,
+            config: {
+                abortSignal: controller.signal
+            }
+        });
+
+        for await (const chunk of stream) {
+            if (controller.signal.aborted) {
+                throw new Error(`Gemini stream timed out after ${GEMINI_TIMEOUT_MS} ms`);
+            }
+            const part = chunk?.text || "";
+            if (part) {
+                fullText += part;
+                if (typeof onChunk === 'function') {
+                    onChunk(part, fullText);
+                }
+            }
+        }
+
+        return fullText.trim();
+    } catch (err) {
+        const isTimeout =
+            err?.name === 'AbortError' ||
+            /timeout|timed out|abort/i.test(String(err?.message || ''));
+
+        if (isTimeout) {
+            console.error(`⏱️ [GEMINI TIMEOUT ${GEMINI_TIMEOUT_MS}ms]:`, err.message);
+            return fullText.trim() || "Took longer than 120 seconds while processing saved context—please try again.";
+        }
+
+        console.error("❌ [GEMINI STREAM ERROR]:", err?.message || err);
+        return fullText.trim() || "Hit a network/API issue while generating a reply—please try again.";
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
 
 const OWNER_PHONE = '9372486797';
 const OWNER_JID = `91${OWNER_PHONE}@s.whatsapp.net`;
 
-let currentOwnerMode = 'personal';
+let currentOwnerMode = 'personal'; // 'personal' | 'business'
 let activeSock = null;
 const botSentIds = new Set();
 const processedMsgIds = new Set();
@@ -151,21 +211,6 @@ function extractText(m) {
         || m.viewOnceMessage?.message?.conversation
         || m.viewOnceMessage?.message?.extendedTextMessage?.text
         || "";
-}
-
-// Ignore bare chit-chat / raw light toggles so they don't bloat topic memory
-function isTrivialChitChatOrToggle(text) {
-    const t = (text || "").trim().toLowerCase();
-    if (!t) return true;
-    const trivialExact = new Set([
-        "hi", "hii", "hiii", "hey", "yo", "sup", "ok", "okay", "k", "kk",
-        "hm", "hmm", "hmmm", "ha", "haan", "yes", "no", "lol", "lmao",
-        "on", "off", "turn on", "turn off", "lights on", "lights off",
-        "good morning", "gm", "good night", "gn", "thanks", "thank you"
-    ]);
-    if (trivialExact.has(t)) return true;
-    if (t.length <= 6 && !/\d/.test(t)) return true;
-    return false;
 }
 
 // --- DATABASE HELPERS ---
@@ -193,6 +238,7 @@ async function savePersonalMemory(jsonPayload) {
             .from('drake_memory')
             .upsert({ id: 'main', data: jsonPayload }, { onConflict: 'id' });
         if (error) console.error("❌ Error saving drake_memory:", error.message);
+        else console.log("💾 [SUCCESS] drake_memory updated!");
     } catch (e) {
         console.error("❌ Exception saving drake_memory:", e.message);
     }
@@ -259,128 +305,6 @@ async function saveChatRecord(recordId, displayName, history, overallInfo) {
             }, { onConflict: 'phone_number' });
     } catch (e) {
         console.error("❌ Exception saving chats_history:", e.message);
-    }
-}
-
-// Appends a daily/standing rule straight into OWNER_PHONE's overall_info in chats_history
-async function appendDailyRuleToOwnerChat(ruleBullet) {
-    if (!ruleBullet) return;
-    const ownerRec = await getChatRecord(OWNER_PHONE);
-    const existing = ownerRec.overall_info || "";
-    const normalized = ruleBullet.trim().startsWith("- ") ? ruleBullet.trim() : `- ${ruleBullet.trim()}`;
-    if (existing.includes(normalized)) return existing;
-    const updated = existing ? `${existing.trim()}\n${normalized}` : normalized;
-    await saveChatRecord(OWNER_PHONE, ownerRec.sender_name || "Himnish", ownerRec.chat_history, updated);
-    return updated;
-}
-
-// --- OWNER TOPIC MEMORY HELPERS (topic, trigger_words, overall_info) ---
-async function getAllTopicIndex() {
-    try {
-        const { data, error } = await supabase
-            .from('owner_topic_memory')
-            .select('topic, trigger_words')
-            .order('updated_at', { ascending: false });
-        if (error || !Array.isArray(data)) return [];
-        return data;
-    } catch (e) {
-        return [];
-    }
-}
-
-async function getTopicsByNames(topicNames) {
-    if (!Array.isArray(topicNames) || topicNames.length === 0) return [];
-    try {
-        const { data, error } = await supabase
-            .from('owner_topic_memory')
-            .select('topic, trigger_words, overall_info')
-            .in('topic', topicNames);
-        if (error || !Array.isArray(data)) return [];
-        return data;
-    } catch (e) {
-        return [];
-    }
-}
-
-function slugifyTopic(rawTopic) {
-    return String(rawTopic || '')
-        .toLowerCase()
-        .trim()
-        .replace(/[^a-z0-9]+/g, '_')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 60);
-}
-
-async function recordOwnerTopicLearning(messageText, replyText, matchedTopicNames = []) {
-    if (isTrivialChitChatOrToggle(messageText)) return;
-
-    try {
-        const allTopics = await getAllTopicIndex();
-        const existingTopicSlugs = allTopics.map(t => t.topic);
-
-        const prompt = `
-You are updating Himnish's topic-based memory table (owner_topic_memory).
-Decide if this exchange contains a genuine topic-specific fact, story, update, or detail (NOT a daily/standing rule, NOT a pure light on/off toggle, NOT casual chit-chat).
-
-Existing topics in DB: ${JSON.stringify(existingTopicSlugs)}
-Likely active topics from this turn: ${JSON.stringify(matchedTopicNames)}
-
-Himnish said: "${messageText}"
-Drake replied: "${replyText}"
-
-Respond ONLY in valid raw JSON (no markdown fences):
-{
-  "save_to_topic": true or false,
-  "topic": "snake_case_topic_name (reuse an existing topic if it fits, or create a clean new one)",
-  "new_trigger_words": ["lowercase_keywords_or_clues"],
-  "new_fact_bullet": "- Concise fact learned on this topic"
-}
-`;
-
-        const res = await ai.models.generateContent({
-            model: 'gemini-3.5-flash-lite',
-            contents: prompt
-        });
-
-        let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-        const parsed = JSON.parse(raw);
-        if (!parsed || !parsed.save_to_topic) return;
-
-        const topicSlug = slugifyTopic(parsed.topic);
-        if (!topicSlug) return;
-
-        const { data: existingRow } = await supabase
-            .from('owner_topic_memory')
-            .select('topic, trigger_words, overall_info')
-            .eq('topic', topicSlug)
-            .maybeSingle();
-
-        const prevTriggers = Array.isArray(existingRow?.trigger_words) ? existingRow.trigger_words : [];
-        const prevInfo = existingRow?.overall_info || "";
-
-        const incomingTriggers = Array.isArray(parsed.new_trigger_words)
-            ? parsed.new_trigger_words.map(t => String(t).toLowerCase().trim()).filter(Boolean)
-            : [];
-        const mergedTriggers = Array.from(new Set([...prevTriggers, ...incomingTriggers])).slice(-50);
-
-        const bullet = (parsed.new_fact_bullet || "").trim();
-        const formattedBullet = bullet ? (bullet.startsWith("- ") ? bullet : `- ${bullet}`) : "";
-        const mergedInfo = formattedBullet
-            ? (prevInfo ? (prevInfo.includes(formattedBullet) ? prevInfo : `${prevInfo.trim()}\n${formattedBullet}`) : formattedBullet)
-            : prevInfo;
-
-        await supabase
-            .from('owner_topic_memory')
-            .upsert({
-                topic: topicSlug,
-                trigger_words: mergedTriggers,
-                overall_info: mergedInfo,
-                updated_at: new Date().toISOString()
-            }, { onConflict: 'topic' });
-
-        console.log(`🧩 [TOPIC MEMORY] Updated "${topicSlug}" (+${incomingTriggers.length} triggers)`);
-    } catch (e) {
-        console.error("⚠️ Topic memory extraction skipped:", e.message);
     }
 }
 
@@ -518,7 +442,7 @@ setInterval(async () => {
     }
 }, 15000);
 
-// --- APPEND-ONLY FACT EXTRACTOR FOR CLIENT / GROUP CHATS ---
+// --- APPEND-ONLY FACT EXTRACTOR ---
 async function appendPermanentFactIfWorthwhile({
     recordId,
     displayName,
@@ -529,22 +453,23 @@ async function appendPermanentFactIfWorthwhile({
     latestMsg,
     currentHistory
 }) {
-    if (isTrivialChitChatOrToggle(latestMsg)) return;
+    const clean = latestMsg.trim();
+    if (clean.length < 12 && !/\d/.test(clean)) return;
 
     try {
         const latestRecord = await getChatRecord(recordId);
         const existingFacts = latestRecord.overall_info || "";
 
         const prompt = `
-You are a strict memory archivist. Decide if the latest message contains any PERMANENT, WORTHWHILE FACT (background/story, requirements, budget, dates, location, preferences, role).
-Ignore casual chit-chat or greetings.
+You are a strict memory archivist. Decide if the latest message contains any PERMANENT, WORTHWHILE FACT about the person (background/story, requirements, budget, dates, location, preferences, role).
+Ignore casual chit-chat, greetings, or one-off light commands.
 
 Context: ${isGroup ? `WhatsApp Group "${displayName}"` : `Direct Chat with ${displayName}`}
 Speaker: ${senderName} (Phone: ${senderPhone})${isOwnerSender ? " [BOSS]" : ""}
 Already Saved Facts (DO NOT DELETE OR REPEAT):
 ${existingFacts || "None yet."}
 
-Latest Message: "${latestMsg.trim()}"
+Latest Message: "${clean}"
 
 Instructions:
 - If NO new concrete fact worth remembering permanently, output ONLY: NONE
@@ -553,12 +478,7 @@ Instructions:
 - NEVER repeat already saved facts.
 `;
 
-        const res = await ai.models.generateContent({
-            model: 'gemini-3.5-flash-lite',
-            contents: prompt
-        });
-
-        const output = (res.text || "").trim();
+        const output = await generateDrakeStreamText(prompt, null, GEMINI_MODEL);
         if (!output || output.toUpperCase() === "NONE" || !output.includes("-")) return;
 
         const newBullets = output.split("\n").map(l => l.trim()).filter(l => l.startsWith("- "));
@@ -574,12 +494,12 @@ Instructions:
     }
 }
 
-// --- SHARED OWNER BRAIN (TOPIC MEMORY + CHATS_HISTORY.OVERALL_INFO DAILY RULES + LAST 10 MSGS) ---
+// --- SHARED OWNER BRAIN (USED BY BOTH WHATSAPP OWNER CHAT & ESP32) ---
 async function runOwnerDrakeBrain(messageText, { sourceLabel = "whatsapp", recordPhone = OWNER_PHONE, recordName = "Himnish" } = {}) {
     const personalMemory = await getPersonalMemory();
     const record = await getChatRecord(recordPhone);
-    let userHistory = record.chat_history; // Previous 10 msgs from chats_history
-    let ownerChatOverallInfo = record.overall_info || ""; // Daily rules / habits / standing instructions
+    let userHistory = record.chat_history;
+    const overallInfo = record.overall_info;
 
     if (currentOwnerMode === 'business') {
         const businessMemory = await getBusinessMemory();
@@ -594,46 +514,15 @@ async function runOwnerDrakeBrain(messageText, { sourceLabel = "whatsapp", recor
 
         try {
             const bizPrompt = `You are Drake, Himnish's co-founder/AI brain for BOMBEAT. Himnish added this rule: "${instruction}". Give a quick, sharp 2-line take on it.`;
-            const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: bizPrompt });
-            if (res.text) replyText = `${replyText}\n\n${res.text.trim()}`;
+            const opinion = await generateDrakeStreamText(bizPrompt, null, GEMINI_MODEL);
+            if (opinion) replyText = `${replyText}\n\n${opinion}`;
         } catch (_) {}
 
         userHistory.push({ role: 'user', sender: recordName, phone: recordPhone, content: `[${sourceLabel}] ${messageText}`, timestamp: new Date().toISOString() });
         userHistory.push({ role: 'assistant', sender: 'Drake', phone: recordPhone, content: replyText, timestamp: new Date().toISOString() });
-        await saveChatRecord(recordPhone, recordName, userHistory.slice(-10), ownerChatOverallInfo);
+        await saveChatRecord(recordPhone, recordName, userHistory.slice(-10), overallInfo);
         return replyText;
     }
-
-    // Step 1: Match incoming message against topic index (topic + trigger_words)
-    const topicIndex = await getAllTopicIndex();
-    let matchedTopicRows = [];
-    let matchedTopicNames = [];
-
-    if (topicIndex.length > 0 && !isTrivialChitChatOrToggle(messageText)) {
-        try {
-            const matchPrompt = `
-Given Himnish's message: "${messageText}"
-And the topic index with trigger words:
-${JSON.stringify(topicIndex)}
-
-Return ONLY a JSON array of "topic" strings whose trigger_words or clues match what Himnish is talking about or asking about. If none match, return [].
-`;
-            const matchRes = await ai.models.generateContent({
-                model: 'gemini-3.5-flash-lite',
-                contents: matchPrompt
-            });
-            const cleanMatch = (matchRes.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-            const parsedTopics = JSON.parse(cleanMatch);
-            if (Array.isArray(parsedTopics) && parsedTopics.length > 0) {
-                matchedTopicNames = parsedTopics.slice(0, 4);
-                matchedTopicRows = await getTopicsByNames(matchedTopicNames);
-            }
-        } catch (_) {}
-    }
-
-    const matchedTopicContext = matchedTopicRows.length > 0
-        ? matchedTopicRows.map(t => `[Topic: ${t.topic} | Triggers: ${(t.trigger_words || []).join(', ')}]\n${t.overall_info || 'No notes'}`).join('\n\n')
-        : "None matched for this message.";
 
     const allRows = await getAllChatsForAnalysis();
     const otherRows = allRows.filter(r => !String(r.phone_number).includes(OWNER_PHONE));
@@ -654,32 +543,27 @@ Current IST Time (Asia/Kolkata, UTC+05:30): ${nowIst}
 Input Source: ${sourceLabel}
 MQTT Connection Status: ${mqttConnected ? "CONNECTED" : "DISCONNECTED"} | Hub Telemetry: ${latestHubTelemetry}
 
-DAILY / STANDING RULES & PREFERENCES (from chats_history.overall_info — ALWAYS follow these):
-${ownerChatOverallInfo || "None yet."}
-
 HARDWARE & LIGHTS SPECS:
 - "all": Master all lights ("ON" or "OFF", optional hex for CLK).
-- "clk" (CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors.
-- "gatt" (GATT--DEMO / neon light): Binary "ON" or "OFF" only.
-- Saved Light Presets: ${JSON.stringify(personalMemory.light_presets || {})}
+- "clk" (also called CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors (e.g. "#FF0000" red, "#0000FF" blue, "#800080" purple, "#FF6400" orange, "#FFFFFF" white, "#D90429" crimson).
+- "gatt" (also called GATT--DEMO / neon light): Binary "ON" or "OFF" only (no colors).
+- Saved Light Presets in Memory: ${JSON.stringify(personalMemory.light_presets || {})}
 
-Matched Topic Memory (only populated when topic trigger words matched):
-${matchedTopicContext}
-
+Core Memory (drake_memory): ${JSON.stringify(personalMemory.core_memories || [])}
 Active Schedules: ${JSON.stringify(activeSchedules)}
+Permanent Facts About Himnish: ${overallInfo || "None yet."}
 
-Other Chats & Groups (use ONLY when asked to analyze/check chats or what someone said):
+Other Chats & Groups Database (use ONLY if Himnish asks to analyze/check chats or what someone said):
 ${compactChatsDump || "None"}
 
-Previous 10 Messages in This Chat:
+Recent 10 Messages with Himnish:
 ${recent10 || "None"}
 
 Himnish's Latest Message: "${messageText}"
 
-Respond ONLY in valid raw JSON (no markdown fences):
+Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fences):
 {
   "reply": "Your natural, sharp, loyal response to Himnish (keep concise if source is esp32)",
-  "daily_rule_for_chat_overall_info": null OR "- Concise daily/standing rule, habit, or light behavior to follow every time (NOT a topic story or one-off toggle)",
   "light_cmd": null OR {
     "target": "all" | "clk" | "gatt" | "preset",
     "state": "ON" | "OFF",
@@ -692,6 +576,7 @@ Respond ONLY in valid raw JSON (no markdown fences):
     "clk_hex": "#RRGGBB or null",
     "gatt_state": "ON" | "OFF"
   },
+  "save_memory": null OR "Fact or memory string if Himnish explicitly asked to remember/note/save something",
   "schedule_action": null OR {
     "operation": "create" | "cancel" | "list",
     "cancel_keyword": "keyword or 'all' if operation is cancel",
@@ -705,12 +590,8 @@ Respond ONLY in valid raw JSON (no markdown fences):
 }
 `;
 
-    const res = await ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: ownerBrainPrompt
-    });
-
-    let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    const streamed = await generateDrakeStreamText(ownerBrainPrompt, null, GEMINI_MODEL);
+    let raw = (streamed || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
     let replyText = raw;
     let parsed = null;
     try {
@@ -720,10 +601,6 @@ Respond ONLY in valid raw JSON (no markdown fences):
     if (parsed) {
         replyText = parsed.reply || "Done, Boss.";
 
-        if (parsed.daily_rule_for_chat_overall_info) {
-            ownerChatOverallInfo = await appendDailyRuleToOwnerChat(parsed.daily_rule_for_chat_overall_info);
-        }
-
         if (parsed.save_preset && parsed.save_preset.name) {
             const pName = parsed.save_preset.name.toLowerCase().trim();
             personalMemory.light_presets[pName] = {
@@ -732,8 +609,14 @@ Respond ONLY in valid raw JSON (no markdown fences):
                 gatt_state: parsed.save_preset.gatt_state || "ON"
             };
             await savePersonalMemory(personalMemory);
-            const presetRule = `- Preset "${pName}": CLK=${parsed.save_preset.clk_state || "ON"}${parsed.save_preset.clk_hex ? ` (${parsed.save_preset.clk_hex})` : ""}, GATT=${parsed.save_preset.gatt_state || "ON"}`;
-            ownerChatOverallInfo = await appendDailyRuleToOwnerChat(presetRule);
+        }
+
+        if (parsed.save_memory) {
+            personalMemory.core_memories.push({
+                memory: parsed.save_memory,
+                timestamp: new Date().toISOString()
+            });
+            await savePersonalMemory(personalMemory);
         }
 
         if (parsed.light_cmd) {
@@ -771,10 +654,18 @@ Respond ONLY in valid raw JSON (no markdown fences):
     userHistory.push({ role: 'assistant', sender: 'Drake', phone: recordPhone, content: replyText, timestamp: new Date().toISOString() });
     userHistory = userHistory.slice(-10);
 
-    await saveChatRecord(recordPhone, recordName, userHistory, ownerChatOverallInfo);
+    await saveChatRecord(recordPhone, recordName, userHistory, overallInfo);
 
-    // Update topic-specific memory in background (skips chit-chat/toggles & daily rules)
-    recordOwnerTopicLearning(messageText, replyText, matchedTopicNames);
+    appendPermanentFactIfWorthwhile({
+        recordId: recordPhone,
+        displayName: recordName,
+        senderPhone: recordPhone,
+        senderName: recordName,
+        isGroup: false,
+        isOwnerSender: true,
+        latestMsg: messageText,
+        currentHistory: userHistory
+    });
 
     return replyText;
 }
@@ -978,6 +869,33 @@ wss.on("connection", (ws) => {
 });
 
 // --- EXPRESS ROUTES ---
+app.post('/chat', async (req, res) => {
+    req.setTimeout(GEMINI_TIMEOUT_MS);
+    res.setTimeout(GEMINI_TIMEOUT_MS);
+
+    try {
+        const promptText = String(req.body?.message || req.body?.text || "").trim();
+        if (!promptText) {
+            return res.status(400).json({ ok: false, error: "Missing 'message' or 'text'" });
+        }
+
+        const replyText = await runOwnerDrakeBrain(promptText, {
+            sourceLabel: req.body?.source || "http",
+            recordPhone: OWNER_PHONE,
+            recordName: "Himnish"
+        });
+
+        return res.json({ ok: true, reply: replyText });
+    } catch (err) {
+        console.error("❌ POST /chat error:", err?.message || err);
+        return res.status(504).json({
+            ok: false,
+            error: "Request timed out or failed while processing memory context.",
+            details: err?.message || "Unknown error"
+        });
+    }
+});
+
 app.get('/', (req, res) => {
     if (isConnected) {
         return res.send(`<h2>🚀 Drake Unified Bot is Online!</h2><p>MQTT (${MQTT_URL}): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`);
@@ -1044,7 +962,7 @@ async function startDrake() {
         } else if (connection === 'open') {
             latestQR = "";
             isConnected = true;
-            console.log('🚀 Drake Unified Bot is online!');
+            console.log('🚀 Drake Unified Bot (WhatsApp + MQTT WSS:8884 + Scheduler + WS PCM) is online!');
         }
     });
 
@@ -1196,8 +1114,7 @@ Latest from ${senderName} (${rawPhone})${isOwner ? " [BOSS]" : ""}: "${messageTe
 Reply naturally and briefly for a group chat:`;
 
                 try {
-                    const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: groupPrompt });
-                    const replyText = (res.text || "").trim();
+                    const replyText = await generateDrakeStreamText(groupPrompt, null, GEMINI_MODEL);
                     if (replyText) {
                         groupHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
                         await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
@@ -1279,12 +1196,8 @@ Respond ONLY with raw JSON:
             let ownerAlert = "";
 
             try {
-                const res = await ai.models.generateContent({
-                    model: 'gemini-3.5-flash-lite',
-                    contents: clientPrompt
-                });
-
-                let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                const streamed = await generateDrakeStreamText(clientPrompt, null, GEMINI_MODEL);
+                let raw = (streamed || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
                 try {
                     const parsed = JSON.parse(raw);
                     replyText = parsed.reply_to_client || raw;
