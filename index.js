@@ -142,19 +142,6 @@ const processedMsgIds = new Set();
 const groupReplyModes = new Map();
 const groupNameCache = new Map();
 
-function getTodayISTDateStr() {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Kolkata',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-    }).formatToParts(new Date());
-    const y = parts.find(p => p.type === 'year')?.value;
-    const m = parts.find(p => p.type === 'month')?.value;
-    const d = parts.find(p => p.type === 'day')?.value;
-    return `${y}-${m}-${d}`;
-}
-
 function extractText(m) {
     if (!m) return "";
     return m.conversation
@@ -164,6 +151,21 @@ function extractText(m) {
         || m.viewOnceMessage?.message?.conversation
         || m.viewOnceMessage?.message?.extendedTextMessage?.text
         || "";
+}
+
+// Ignore bare chit-chat / raw light toggles so they don't bloat topic memory
+function isTrivialChitChatOrToggle(text) {
+    const t = (text || "").trim().toLowerCase();
+    if (!t) return true;
+    const trivialExact = new Set([
+        "hi", "hii", "hiii", "hey", "yo", "sup", "ok", "okay", "k", "kk",
+        "hm", "hmm", "hmmm", "ha", "haan", "yes", "no", "lol", "lmao",
+        "on", "off", "turn on", "turn off", "lights on", "lights off",
+        "good morning", "gm", "good night", "gn", "thanks", "thank you"
+    ]);
+    if (trivialExact.has(t)) return true;
+    if (t.length <= 6 && !/\d/.test(t)) return true;
+    return false;
 }
 
 // --- DATABASE HELPERS ---
@@ -260,26 +262,25 @@ async function saveChatRecord(recordId, displayName, history, overallInfo) {
     }
 }
 
-// Appends a rule/preset/light behavior directly into OWNER_PHONE's overall_info in chats_history
-async function appendRuleToOwnerChatOverallInfo(ruleBullet) {
+// Appends a daily/standing rule straight into OWNER_PHONE's overall_info in chats_history
+async function appendDailyRuleToOwnerChat(ruleBullet) {
     if (!ruleBullet) return;
     const ownerRec = await getChatRecord(OWNER_PHONE);
     const existing = ownerRec.overall_info || "";
-    const normalized = ruleBullet.startsWith("- ") ? ruleBullet : `- ${ruleBullet}`;
+    const normalized = ruleBullet.trim().startsWith("- ") ? ruleBullet.trim() : `- ${ruleBullet.trim()}`;
     if (existing.includes(normalized)) return existing;
     const updated = existing ? `${existing.trim()}\n${normalized}` : normalized;
     await saveChatRecord(OWNER_PHONE, ownerRec.sender_name || "Himnish", ownerRec.chat_history, updated);
     return updated;
 }
 
-// --- OWNER DAILY MEMORY HELPERS (day, trigger_words, overall_info) ---
-async function getDailyMemoryIndex() {
+// --- OWNER TOPIC MEMORY HELPERS (topic, trigger_words, overall_info) ---
+async function getAllTopicIndex() {
     try {
         const { data, error } = await supabase
-            .from('owner_daily_memory')
-            .select('day, trigger_words')
-            .order('day', { ascending: false })
-            .limit(45);
+            .from('owner_topic_memory')
+            .select('topic, trigger_words')
+            .order('updated_at', { ascending: false });
         if (error || !Array.isArray(data)) return [];
         return data;
     } catch (e) {
@@ -287,14 +288,13 @@ async function getDailyMemoryIndex() {
     }
 }
 
-async function getDailyMemoryByDays(daysArray) {
-    if (!Array.isArray(daysArray) || daysArray.length === 0) return [];
+async function getTopicsByNames(topicNames) {
+    if (!Array.isArray(topicNames) || topicNames.length === 0) return [];
     try {
         const { data, error } = await supabase
-            .from('owner_daily_memory')
-            .select('day, trigger_words, overall_info')
-            .in('day', daysArray)
-            .order('day', { ascending: false });
+            .from('owner_topic_memory')
+            .select('topic, trigger_words, overall_info')
+            .in('topic', topicNames);
         if (error || !Array.isArray(data)) return [];
         return data;
     } catch (e) {
@@ -302,37 +302,38 @@ async function getDailyMemoryByDays(daysArray) {
     }
 }
 
-async function recordOwnerDailyLearning(messageText, replyText) {
-    const clean = (messageText || "").trim();
-    if (clean.length < 10 && !/\d/.test(clean)) return;
+function slugifyTopic(rawTopic) {
+    return String(rawTopic || '')
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 60);
+}
 
-    const today = getTodayISTDateStr();
+async function recordOwnerTopicLearning(messageText, replyText, matchedTopicNames = []) {
+    if (isTrivialChitChatOrToggle(messageText)) return;
+
     try {
-        const { data: existingRow } = await supabase
-            .from('owner_daily_memory')
-            .select('day, trigger_words, overall_info')
-            .eq('day', today)
-            .maybeSingle();
-
-        const prevTriggers = Array.isArray(existingRow?.trigger_words) ? existingRow.trigger_words : [];
-        const prevInfo = existingRow?.overall_info || "";
+        const allTopics = await getAllTopicIndex();
+        const existingTopicSlugs = allTopics.map(t => t.topic);
 
         const prompt = `
-You are updating today's (${today}) personal memory log for Himnish.
-Decide if there is a concrete fact, event, preference, plan, or detail learned about Himnish or his day from this exchange (skip pure greetings or bare light commands).
+You are updating Himnish's topic-based memory table (owner_topic_memory).
+Decide if this exchange contains a genuine topic-specific fact, story, update, or detail (NOT a daily/standing rule, NOT a pure light on/off toggle, NOT casual chit-chat).
 
-Existing trigger words for ${today}: ${JSON.stringify(prevTriggers)}
-Existing overall_info for ${today}:
-${prevInfo || "None yet."}
+Existing topics in DB: ${JSON.stringify(existingTopicSlugs)}
+Likely active topics from this turn: ${JSON.stringify(matchedTopicNames)}
 
-Himnish said: "${clean}"
+Himnish said: "${messageText}"
 Drake replied: "${replyText}"
 
 Respond ONLY in valid raw JSON (no markdown fences):
 {
-  "worth_saving": true or false,
-  "new_triggers": ["short_lowercase_keywords_or_clues"],
-  "new_fact_bullet": "- Short concise fact learned today"
+  "save_to_topic": true or false,
+  "topic": "snake_case_topic_name (reuse an existing topic if it fits, or create a clean new one)",
+  "new_trigger_words": ["lowercase_keywords_or_clues"],
+  "new_fact_bullet": "- Concise fact learned on this topic"
 }
 `;
 
@@ -343,12 +344,24 @@ Respond ONLY in valid raw JSON (no markdown fences):
 
         let raw = (res.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
         const parsed = JSON.parse(raw);
-        if (!parsed || !parsed.worth_saving) return;
+        if (!parsed || !parsed.save_to_topic) return;
 
-        const incomingTriggers = Array.isArray(parsed.new_triggers)
-            ? parsed.new_triggers.map(t => String(t).toLowerCase().trim()).filter(Boolean)
+        const topicSlug = slugifyTopic(parsed.topic);
+        if (!topicSlug) return;
+
+        const { data: existingRow } = await supabase
+            .from('owner_topic_memory')
+            .select('topic, trigger_words, overall_info')
+            .eq('topic', topicSlug)
+            .maybeSingle();
+
+        const prevTriggers = Array.isArray(existingRow?.trigger_words) ? existingRow.trigger_words : [];
+        const prevInfo = existingRow?.overall_info || "";
+
+        const incomingTriggers = Array.isArray(parsed.new_trigger_words)
+            ? parsed.new_trigger_words.map(t => String(t).toLowerCase().trim()).filter(Boolean)
             : [];
-        const mergedTriggers = Array.from(new Set([...prevTriggers, ...incomingTriggers])).slice(-40);
+        const mergedTriggers = Array.from(new Set([...prevTriggers, ...incomingTriggers])).slice(-50);
 
         const bullet = (parsed.new_fact_bullet || "").trim();
         const formattedBullet = bullet ? (bullet.startsWith("- ") ? bullet : `- ${bullet}`) : "";
@@ -357,15 +370,17 @@ Respond ONLY in valid raw JSON (no markdown fences):
             : prevInfo;
 
         await supabase
-            .from('owner_daily_memory')
+            .from('owner_topic_memory')
             .upsert({
-                day: today,
+                topic: topicSlug,
                 trigger_words: mergedTriggers,
                 overall_info: mergedInfo,
                 updated_at: new Date().toISOString()
-            }, { onConflict: 'day' });
+            }, { onConflict: 'topic' });
+
+        console.log(`🧩 [TOPIC MEMORY] Updated "${topicSlug}" (+${incomingTriggers.length} triggers)`);
     } catch (e) {
-        console.error("⚠️ Daily memory extraction skipped:", e.message);
+        console.error("⚠️ Topic memory extraction skipped:", e.message);
     }
 }
 
@@ -514,8 +529,7 @@ async function appendPermanentFactIfWorthwhile({
     latestMsg,
     currentHistory
 }) {
-    const clean = latestMsg.trim();
-    if (clean.length < 12 && !/\d/.test(clean)) return;
+    if (isTrivialChitChatOrToggle(latestMsg)) return;
 
     try {
         const latestRecord = await getChatRecord(recordId);
@@ -530,7 +544,7 @@ Speaker: ${senderName} (Phone: ${senderPhone})${isOwnerSender ? " [BOSS]" : ""}
 Already Saved Facts (DO NOT DELETE OR REPEAT):
 ${existingFacts || "None yet."}
 
-Latest Message: "${clean}"
+Latest Message: "${latestMsg.trim()}"
 
 Instructions:
 - If NO new concrete fact worth remembering permanently, output ONLY: NONE
@@ -560,12 +574,12 @@ Instructions:
     }
 }
 
-// --- SHARED OWNER BRAIN (TRIGGER-BASED DAILY MEMORY + RULES IN CHATS_HISTORY.OVERALL_INFO) ---
+// --- SHARED OWNER BRAIN (TOPIC MEMORY + CHATS_HISTORY.OVERALL_INFO DAILY RULES + LAST 10 MSGS) ---
 async function runOwnerDrakeBrain(messageText, { sourceLabel = "whatsapp", recordPhone = OWNER_PHONE, recordName = "Himnish" } = {}) {
     const personalMemory = await getPersonalMemory();
     const record = await getChatRecord(recordPhone);
-    let userHistory = record.chat_history;
-    let ownerChatOverallInfo = record.overall_info || "";
+    let userHistory = record.chat_history; // Previous 10 msgs from chats_history
+    let ownerChatOverallInfo = record.overall_info || ""; // Daily rules / habits / standing instructions
 
     if (currentOwnerMode === 'business') {
         const businessMemory = await getBusinessMemory();
@@ -590,39 +604,36 @@ async function runOwnerDrakeBrain(messageText, { sourceLabel = "whatsapp", recor
         return replyText;
     }
 
-    const todayStr = getTodayISTDateStr();
-    const dailyIndex = await getDailyMemoryIndex();
-    const todayRows = await getDailyMemoryByDays([todayStr]);
-    const todayMemory = todayRows[0] || { day: todayStr, trigger_words: [], overall_info: "" };
+    // Step 1: Match incoming message against topic index (topic + trigger_words)
+    const topicIndex = await getAllTopicIndex();
+    let matchedTopicRows = [];
+    let matchedTopicNames = [];
 
-    // Step 1: Ask Gemini which past day trigger words match the user's question (if any)
-    let matchedPastMemoryText = "";
-    const pastIndex = dailyIndex.filter(d => d.day !== todayStr);
-    if (pastIndex.length > 0) {
+    if (topicIndex.length > 0 && !isTrivialChitChatOrToggle(messageText)) {
         try {
             const matchPrompt = `
 Given Himnish's message: "${messageText}"
-And the index of past dates with their trigger words:
-${JSON.stringify(pastIndex)}
+And the topic index with trigger words:
+${JSON.stringify(topicIndex)}
 
-Return ONLY a JSON array of "day" strings (e.g. ["2026-12-03"]) whose trigger_words or clues match what Himnish is asking about or referencing. If none match, return [].
+Return ONLY a JSON array of "topic" strings whose trigger_words or clues match what Himnish is talking about or asking about. If none match, return [].
 `;
             const matchRes = await ai.models.generateContent({
                 model: 'gemini-3.5-flash-lite',
                 contents: matchPrompt
             });
             const cleanMatch = (matchRes.text || "").trim().replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-            const matchedDays = JSON.parse(cleanMatch);
-            if (Array.isArray(matchedDays) && matchedDays.length > 0) {
-                const fetchedDays = await getDailyMemoryByDays(matchedDays.slice(0, 5));
-                if (fetchedDays.length > 0) {
-                    matchedPastMemoryText = fetchedDays
-                        .map(d => `[Day: ${d.day} | Triggers: ${(d.trigger_words || []).join(', ')}]\n${d.overall_info || 'No notes'}`)
-                        .join('\n\n');
-                }
+            const parsedTopics = JSON.parse(cleanMatch);
+            if (Array.isArray(parsedTopics) && parsedTopics.length > 0) {
+                matchedTopicNames = parsedTopics.slice(0, 4);
+                matchedTopicRows = await getTopicsByNames(matchedTopicNames);
             }
         } catch (_) {}
     }
+
+    const matchedTopicContext = matchedTopicRows.length > 0
+        ? matchedTopicRows.map(t => `[Topic: ${t.topic} | Triggers: ${(t.trigger_words || []).join(', ')}]\n${t.overall_info || 'No notes'}`).join('\n\n')
+        : "None matched for this message.";
 
     const allRows = await getAllChatsForAnalysis();
     const otherRows = allRows.filter(r => !String(r.phone_number).includes(OWNER_PHONE));
@@ -640,9 +651,11 @@ Return ONLY a JSON array of "day" strings (e.g. ["2026-12-03"]) whose trigger_wo
 You are Drake, Himnish's personal AI assistant, smart-room controller, and scheduler.
 Current UTC ISO Time: ${nowIso}
 Current IST Time (Asia/Kolkata, UTC+05:30): ${nowIst}
-Today's IST Date: ${todayStr}
 Input Source: ${sourceLabel}
 MQTT Connection Status: ${mqttConnected ? "CONNECTED" : "DISCONNECTED"} | Hub Telemetry: ${latestHubTelemetry}
+
+DAILY / STANDING RULES & PREFERENCES (from chats_history.overall_info — ALWAYS follow these):
+${ownerChatOverallInfo || "None yet."}
 
 HARDWARE & LIGHTS SPECS:
 - "all": Master all lights ("ON" or "OFF", optional hex for CLK).
@@ -650,22 +663,15 @@ HARDWARE & LIGHTS SPECS:
 - "gatt" (GATT--DEMO / neon light): Binary "ON" or "OFF" only.
 - Saved Light Presets: ${JSON.stringify(personalMemory.light_presets || {})}
 
-Rules, Presets & Light Behaviors Learned in Himnish's Chat (chats_history.overall_info):
-${ownerChatOverallInfo || "None yet."}
-
-Today's Daily Memory (${todayStr}):
-Triggers: ${(todayMemory.trigger_words || []).join(', ') || 'None'}
-Info: ${todayMemory.overall_info || 'None yet.'}
-
-Matched Past Daily Memory (only populated when trigger words matched):
-${matchedPastMemoryText || "None matched for this message."}
+Matched Topic Memory (only populated when topic trigger words matched):
+${matchedTopicContext}
 
 Active Schedules: ${JSON.stringify(activeSchedules)}
 
 Other Chats & Groups (use ONLY when asked to analyze/check chats or what someone said):
 ${compactChatsDump || "None"}
 
-Recent 10 Messages with Himnish:
+Previous 10 Messages in This Chat:
 ${recent10 || "None"}
 
 Himnish's Latest Message: "${messageText}"
@@ -673,7 +679,7 @@ Himnish's Latest Message: "${messageText}"
 Respond ONLY in valid raw JSON (no markdown fences):
 {
   "reply": "Your natural, sharp, loyal response to Himnish (keep concise if source is esp32)",
-  "learned_rule_for_chat_overall_info": null OR "- Concise rule, light preset behavior, or schedule/on-off rule to store in chats_history overall_info",
+  "daily_rule_for_chat_overall_info": null OR "- Concise daily/standing rule, habit, or light behavior to follow every time (NOT a topic story or one-off toggle)",
   "light_cmd": null OR {
     "target": "all" | "clk" | "gatt" | "preset",
     "state": "ON" | "OFF",
@@ -714,8 +720,8 @@ Respond ONLY in valid raw JSON (no markdown fences):
     if (parsed) {
         replyText = parsed.reply || "Done, Boss.";
 
-        if (parsed.learned_rule_for_chat_overall_info) {
-            ownerChatOverallInfo = await appendRuleToOwnerChatOverallInfo(parsed.learned_rule_for_chat_overall_info);
+        if (parsed.daily_rule_for_chat_overall_info) {
+            ownerChatOverallInfo = await appendDailyRuleToOwnerChat(parsed.daily_rule_for_chat_overall_info);
         }
 
         if (parsed.save_preset && parsed.save_preset.name) {
@@ -727,7 +733,7 @@ Respond ONLY in valid raw JSON (no markdown fences):
             };
             await savePersonalMemory(personalMemory);
             const presetRule = `- Preset "${pName}": CLK=${parsed.save_preset.clk_state || "ON"}${parsed.save_preset.clk_hex ? ` (${parsed.save_preset.clk_hex})` : ""}, GATT=${parsed.save_preset.gatt_state || "ON"}`;
-            ownerChatOverallInfo = await appendRuleToOwnerChatOverallInfo(presetRule);
+            ownerChatOverallInfo = await appendDailyRuleToOwnerChat(presetRule);
         }
 
         if (parsed.light_cmd) {
@@ -755,8 +761,6 @@ Respond ONLY in valid raw JSON (no markdown fences):
                     run_at: sa.run_at_iso,
                     recurrence: sa.recurrence || 'once'
                 });
-                const schedRule = `- Schedule (${sa.recurrence || 'once'} at ${sa.run_at_iso}): ${sa.title || 'Scheduled Task'}`;
-                ownerChatOverallInfo = await appendRuleToOwnerChatOverallInfo(schedRule);
             } else if (sa.operation === 'cancel') {
                 await cancelSchedules(sa.cancel_keyword || 'all');
             }
@@ -769,7 +773,8 @@ Respond ONLY in valid raw JSON (no markdown fences):
 
     await saveChatRecord(recordPhone, recordName, userHistory, ownerChatOverallInfo);
 
-    recordOwnerDailyLearning(messageText, replyText);
+    // Update topic-specific memory in background (skips chit-chat/toggles & daily rules)
+    recordOwnerTopicLearning(messageText, replyText, matchedTopicNames);
 
     return replyText;
 }
