@@ -1,19 +1,24 @@
 {
-  "name": "drake-whatsapp-supabase",
+  "name": "drake-unified-bot",
   "version": "1.0.0",
+  "description": "Drake WhatsApp, MQTT Lights, Scheduler, and ESP32 WebSocket PCM Audio Server",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
-    "@google/genai": "latest",
+    "@google/genai": "^1.0.0",
     "@hapi/boom": "^10.0.1",
-    "@supabase/supabase-js": "^2.39.0",
-    "@whiskeysockets/baileys": "latest",
-    "dotenv": "^16.4.5",
-    "express": "^4.18.2",
+    "@supabase/supabase-js": "^2.49.0",
+    "baileys": "^6.7.16",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ffmpeg-static": "^5.2.0",
     "mqtt": "^5.10.1",
-    "pino": "^8.19.0",
-    "qrcode-terminal": "^0.12.0"
+    "pino": "^9.6.0",
+    "ws": "^8.18.0"
   }
 }
