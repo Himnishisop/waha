@@ -9,7 +9,6 @@ const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
-// Global safety nets so an unexpected promise rejection never kills the process
 process.on('unhandledRejection', (err) => {
     console.error('❌ [UNHANDLED REJECTION]:', err && err.message ? err.message : err);
 });
@@ -25,7 +24,7 @@ const PORT = process.env.PORT || 8000;
 const ESP32_API_KEY = process.env.ESP32_API_KEY || "change-this-secret";
 const MODEL_NAME = 'gemini-3.5-flash-lite';
 
-let latestQR = null;
+let latestQR = "";
 let isConnected = false;
 
 // 2. MQTT Setup (WSS TLS on Port 8884)
@@ -150,6 +149,7 @@ const OWNER_JID = `91${OWNER_PHONE}@s.whatsapp.net`;
 
 let currentOwnerMode = 'personal';
 let activeSock = null;
+let isStartingSocket = false;
 const botSentIds = new Set();
 const processedMsgIds = new Set();
 const groupReplyModes = new Map();
@@ -526,7 +526,7 @@ Instructions:
 }
 
 // --- HTTP ROUTES ---
-pp.get('/', (req, res) => {
+app.get('/', (req, res) => {
     if (isConnected) {
         return res.send(
             `<h2>🚀 Drake Unified Bot is Online!</h2>` +
@@ -536,46 +536,48 @@ pp.get('/', (req, res) => {
     if (!latestQR) {
         return res.send(
             `<div style="font-family:sans-serif;text-align:center;margin-top:60px;">` +
-            `<h2>⏳ Waiting for WhatsApp QR string...</h2>` +
-            `<p>If it stays here, click <a href="/reset-qr">/reset-qr</a> to force a fresh session.</p>` +
-            `<script>setTimeout(()=>location.reload(), 3000)</script>` +
-            `</div>`
+            `<h2>⏳ Generating QR code... Refreshing in 3 seconds.</h2>` +
+            `<p><a href="/reset-qr">Force Fresh QR (/reset-qr)</a></p>` +
+            `<script>setTimeout(()=>location.reload(), 3000)</script></div>`
         );
     }
 
-    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&ecc=L&data=${encodeURIComponent(latestQR)}`;
+    const safeQrJson = JSON.stringify(latestQR);
     res.send(`
-        <div style="font-family:sans-serif;text-align:center;margin-top:40px;">
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="utf-8" />
+            <title>Drake WhatsApp QR</title>
+            <script src="[https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js](https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js)"></script>
+        </head>
+        <body style="font-family:sans-serif;text-align:center;margin-top:50px;background:#0a0a0a;color:#fff;">
             <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
-            <img id="qrImg" src="${qrImgUrl}" alt="WhatsApp QR" style="width:320px;height:320px;border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" onerror="document.getElementById('qrFallback').style.display='block';this.style.display='none';" />
-            <div id="qrFallback" style="display:none;max-width:520px;margin:16px auto;padding:12px;border:1px solid #444;word-break:break-all;font-family:monospace;font-size:12px;">
-                QR image blocked or too large. Raw QR string:<br><br>${latestQR.replace(/</g, '&lt;')}
-            </div>
-            <p>Auto-refreshes every 15 seconds.</p>
-            <script>setTimeout(()=>location.reload(), 15000)</script>
-        </div>
+            <canvas id="qrCanvas" style="background:#fff;padding:12px;border-radius:12px;"></canvas>
+            <p style="color:#aaa;">If scan fails, click <a href="/reset-qr" style="color:#ff4d4d;">Reset Session</a>.</p>
+            <script>
+                const qrData = ${safeQrJson};
+                QRCode.toCanvas(document.getElementById('qrCanvas'), qrData, { width: 280 }, function (err) {
+                    if (err) document.body.innerHTML += '<p style="color:red;">QR render error: ' + err.message + '</p>';
+                });
+                setTimeout(() => location.reload(), 20000);
+            </script>
+        </body>
+        </html>
     `);
 });
-app.get('/reset-qr', async (req, res) => {
+
+app.get('/reset-qr', (req, res) => {
     try {
-        latestQR = null;
-        isConnected = false;
-
-        if (activeSock) {
-            try {
-                activeSock.ev.removeAllListeners();
-                activeSock.end(undefined);
-            } catch (_) {}
-            activeSock = null;
-        }
-
         const authDir = path.join(__dirname, 'auth_info_baileys');
         if (fs.existsSync(authDir)) {
             fs.rmSync(authDir, { recursive: true, force: true });
         }
-
+        latestQR = "";
+        isConnected = false;
+        isStartingSocket = false;
         startDrake();
-        res.send('<h2>♻️ Old session closed & wiped! Loading QR...</h2><script>setTimeout(()=>{window.location="/"}, 4000)</script>');
+        res.send('<h2>♻️ Session wiped! Generating a fresh QR code...</h2><script>setTimeout(()=>{window.location="/"}, 3000)</script>');
     } catch (e) {
         res.status(500).send(`Error resetting session: ${e.message}`);
     }
@@ -638,7 +640,18 @@ app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${P
 
 // --- WHATSAPP SOCKET CONNECTION ---
 async function startDrake() {
+    if (isStartingSocket) return;
+    isStartingSocket = true;
+
     try {
+        if (activeSock) {
+            try {
+                activeSock.ev.removeAllListeners();
+                activeSock.end(undefined);
+            } catch (_) {}
+            activeSock = null;
+        }
+
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
         const sock = makeWASocket({
@@ -648,6 +661,7 @@ async function startDrake() {
             printQRInTerminal: false
         });
         activeSock = sock;
+        isStartingSocket = false;
 
         sock.ev.on('creds.update', saveCreds);
 
@@ -665,9 +679,14 @@ async function startDrake() {
                     : 0;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`⚠️ [WA] Connection closed (code ${statusCode}). Reconnect: ${shouldReconnect}`);
-                if (shouldReconnect) {
-                    setTimeout(() => startDrake(), 2500);
+                if (!shouldReconnect) {
+                    const authDir = path.join(__dirname, 'auth_info_baileys');
+                    if (fs.existsSync(authDir)) {
+                        fs.rmSync(authDir, { recursive: true, force: true });
+                    }
+                    latestQR = "";
                 }
+                setTimeout(() => startDrake(), 2500);
             } else if (connection === 'open') {
                 latestQR = "";
                 isConnected = true;
@@ -743,7 +762,6 @@ async function startDrake() {
                         }
                     };
 
-                    // ==================== GROUP CHAT HANDLING ====================
                     if (isGroup) {
                         let groupName = groupNameCache.get(remoteJid);
                         if (!groupName) {
@@ -833,7 +851,6 @@ Reply naturally and briefly for a group chat:`;
                         continue;
                     }
 
-                    // ==================== DIRECT MESSAGE (DM) HANDLING ====================
                     const senderPhone = isSelfDM ? OWNER_PHONE : rawPhone;
 
                     if (isOwner) {
@@ -854,7 +871,6 @@ Reply naturally and briefly for a group chat:`;
                     let userHistory = record.chat_history;
                     const overallInfo = record.overall_info;
 
-                    // ==================== OWNER DM ====================
                     if (isOwner) {
                         const personalMemory = await getPersonalMemory();
 
@@ -1027,7 +1043,6 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                         continue;
                     }
 
-                    // ==================== CLIENT DM ====================
                     const businessMemory = await getBusinessMemory();
                     const personalMemory = await getPersonalMemory();
                     const learnedRules = (businessMemory.owner_instructions || []).map(r => `- ${r}`).join('\n');
@@ -1094,6 +1109,7 @@ Respond ONLY with raw JSON:
             }
         });
     } catch (startErr) {
+        isStartingSocket = false;
         console.error('❌ [startDrake FATAL]:', startErr && startErr.message ? startErr.message : startErr);
         setTimeout(() => startDrake(), 3000);
     }
