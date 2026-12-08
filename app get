@@ -25,7 +25,7 @@ const PORT = process.env.PORT || 8000;
 const ESP32_API_KEY = process.env.ESP32_API_KEY || "change-this-secret";
 const MODEL_NAME = 'gemini-3.5-flash-lite';
 
-let latestQR = "";
+let latestQR = null;
 let isConnected = false;
 
 // 2. MQTT Setup (WSS TLS on Port 8884)
@@ -526,7 +526,7 @@ Instructions:
 }
 
 // --- HTTP ROUTES ---
-app.get('/', (req, res) => {
+pp.get('/', (req, res) => {
     if (isConnected) {
         return res.send(
             `<h2>🚀 Drake Unified Bot is Online!</h2>` +
@@ -534,29 +534,48 @@ app.get('/', (req, res) => {
         );
     }
     if (!latestQR) {
-        return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
+        return res.send(
+            `<div style="font-family:sans-serif;text-align:center;margin-top:60px;">` +
+            `<h2>⏳ Waiting for WhatsApp QR string...</h2>` +
+            `<p>If it stays here, click <a href="/reset-qr">/reset-qr</a> to force a fresh session.</p>` +
+            `<script>setTimeout(()=>location.reload(), 3000)</script>` +
+            `</div>`
+        );
     }
-    const qrImgUrl = `[https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=$](https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=$){encodeURIComponent(latestQR)}`;
+
+    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&ecc=L&data=${encodeURIComponent(latestQR)}`;
     res.send(`
-        <div style="font-family:sans-serif;text-align:center;margin-top:50px;">
+        <div style="font-family:sans-serif;text-align:center;margin-top:40px;">
             <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
-            <img src="${qrImgUrl}" style="border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" />
-            <p>Page auto-refreshes every 15 seconds.</p>
+            <img id="qrImg" src="${qrImgUrl}" alt="WhatsApp QR" style="width:320px;height:320px;border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" onerror="document.getElementById('qrFallback').style.display='block';this.style.display='none';" />
+            <div id="qrFallback" style="display:none;max-width:520px;margin:16px auto;padding:12px;border:1px solid #444;word-break:break-all;font-family:monospace;font-size:12px;">
+                QR image blocked or too large. Raw QR string:<br><br>${latestQR.replace(/</g, '&lt;')}
+            </div>
+            <p>Auto-refreshes every 15 seconds.</p>
             <script>setTimeout(()=>location.reload(), 15000)</script>
         </div>
     `);
 });
-
-app.get('/reset-qr', (req, res) => {
+app.get('/reset-qr', async (req, res) => {
     try {
+        latestQR = null;
+        isConnected = false;
+
+        if (activeSock) {
+            try {
+                activeSock.ev.removeAllListeners();
+                activeSock.end(undefined);
+            } catch (_) {}
+            activeSock = null;
+        }
+
         const authDir = path.join(__dirname, 'auth_info_baileys');
         if (fs.existsSync(authDir)) {
             fs.rmSync(authDir, { recursive: true, force: true });
         }
-        latestQR = "";
-        isConnected = false;
+
         startDrake();
-        res.send('<h2>♻️ Session wiped! Generating a fresh QR code...</h2><script>setTimeout(()=>{window.location="/"}, 3000)</script>');
+        res.send('<h2>♻️ Old session closed & wiped! Loading QR...</h2><script>setTimeout(()=>{window.location="/"}, 4000)</script>');
     } catch (e) {
         res.status(500).send(`Error resetting session: ${e.message}`);
     }
