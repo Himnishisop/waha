@@ -3,6 +3,7 @@ const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const express = require('express');
 const mqtt = require('mqtt');
+const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
 const { GoogleGenAI } = require('@google/genai');
@@ -149,7 +150,6 @@ const OWNER_JID = `91${OWNER_PHONE}@s.whatsapp.net`;
 
 let currentOwnerMode = 'personal';
 let activeSock = null;
-let isStartingSocket = false;
 const botSentIds = new Set();
 const processedMsgIds = new Set();
 const groupReplyModes = new Map();
@@ -525,8 +525,8 @@ Instructions:
     }
 }
 
-// --- HTTP ROUTES ---
-app.get('/', (req, res) => {
+// --- HTTP ROUTES (Local SVG QR so external image hosts never fail) ---
+app.get('/', async (req, res) => {
     if (isConnected) {
         return res.send(
             `<h2>🚀 Drake Unified Bot is Online!</h2>` +
@@ -534,37 +534,23 @@ app.get('/', (req, res) => {
         );
     }
     if (!latestQR) {
-        return res.send(
-            `<div style="font-family:sans-serif;text-align:center;margin-top:60px;">` +
-            `<h2>⏳ Generating QR code... Refreshing in 3 seconds.</h2>` +
-            `<p><a href="/reset-qr">Force Fresh QR (/reset-qr)</a></p>` +
-            `<script>setTimeout(()=>location.reload(), 3000)</script></div>`
-        );
+        return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
     }
-
-    const safeQrJson = JSON.stringify(latestQR);
-    res.send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8" />
-            <title>Drake WhatsApp QR</title>
-            <script src="[https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js](https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js)"></script>
-        </head>
-        <body style="font-family:sans-serif;text-align:center;margin-top:50px;background:#0a0a0a;color:#fff;">
-            <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
-            <canvas id="qrCanvas" style="background:#fff;padding:12px;border-radius:12px;"></canvas>
-            <p style="color:#aaa;">If scan fails, click <a href="/reset-qr" style="color:#ff4d4d;">Reset Session</a>.</p>
-            <script>
-                const qrData = ${safeQrJson};
-                QRCode.toCanvas(document.getElementById('qrCanvas'), qrData, { width: 280 }, function (err) {
-                    if (err) document.body.innerHTML += '<p style="color:red;">QR render error: ' + err.message + '</p>';
-                });
-                setTimeout(() => location.reload(), 20000);
-            </script>
-        </body>
-        </html>
-    `);
+    try {
+        const qrSvg = await QRCode.toString(latestQR, { type: 'svg', margin: 2, width: 280 });
+        res.send(`
+            <div style="font-family:sans-serif;text-align:center;margin-top:40px;">
+                <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
+                <div style="display:inline-block;padding:12px;background:#fff;border-radius:12px;box-shadow:0 0 15px rgba(0,0,0,0.2);">
+                    ${qrSvg}
+                </div>
+                <p>Page auto-refreshes every 15 seconds.</p>
+                <script>setTimeout(()=>location.reload(), 15000)</script>
+            </div>
+        `);
+    } catch (qrErr) {
+        res.send(`<h2>QR Render Error: ${qrErr.message}</h2><p>Raw QR string: <code>${latestQR}</code></p>`);
+    }
 });
 
 app.get('/reset-qr', (req, res) => {
@@ -575,7 +561,6 @@ app.get('/reset-qr', (req, res) => {
         }
         latestQR = "";
         isConnected = false;
-        isStartingSocket = false;
         startDrake();
         res.send('<h2>♻️ Session wiped! Generating a fresh QR code...</h2><script>setTimeout(()=>{window.location="/"}, 3000)</script>');
     } catch (e) {
@@ -640,18 +625,7 @@ app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${P
 
 // --- WHATSAPP SOCKET CONNECTION ---
 async function startDrake() {
-    if (isStartingSocket) return;
-    isStartingSocket = true;
-
     try {
-        if (activeSock) {
-            try {
-                activeSock.ev.removeAllListeners();
-                activeSock.end(undefined);
-            } catch (_) {}
-            activeSock = null;
-        }
-
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
         const sock = makeWASocket({
@@ -661,7 +635,6 @@ async function startDrake() {
             printQRInTerminal: false
         });
         activeSock = sock;
-        isStartingSocket = false;
 
         sock.ev.on('creds.update', saveCreds);
 
@@ -679,14 +652,9 @@ async function startDrake() {
                     : 0;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 console.log(`⚠️ [WA] Connection closed (code ${statusCode}). Reconnect: ${shouldReconnect}`);
-                if (!shouldReconnect) {
-                    const authDir = path.join(__dirname, 'auth_info_baileys');
-                    if (fs.existsSync(authDir)) {
-                        fs.rmSync(authDir, { recursive: true, force: true });
-                    }
-                    latestQR = "";
+                if (shouldReconnect) {
+                    setTimeout(() => startDrake(), 2500);
                 }
-                setTimeout(() => startDrake(), 2500);
             } else if (connection === 'open') {
                 latestQR = "";
                 isConnected = true;
@@ -762,6 +730,7 @@ async function startDrake() {
                         }
                     };
 
+                    // ==================== GROUP CHAT HANDLING ====================
                     if (isGroup) {
                         let groupName = groupNameCache.get(remoteJid);
                         if (!groupName) {
@@ -851,6 +820,7 @@ Reply naturally and briefly for a group chat:`;
                         continue;
                     }
 
+                    // ==================== DIRECT MESSAGE (DM) HANDLING ====================
                     const senderPhone = isSelfDM ? OWNER_PHONE : rawPhone;
 
                     if (isOwner) {
@@ -871,6 +841,7 @@ Reply naturally and briefly for a group chat:`;
                     let userHistory = record.chat_history;
                     const overallInfo = record.overall_info;
 
+                    // ==================== OWNER DM ====================
                     if (isOwner) {
                         const personalMemory = await getPersonalMemory();
 
@@ -1043,6 +1014,7 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                         continue;
                     }
 
+                    // ==================== CLIENT DM ====================
                     const businessMemory = await getBusinessMemory();
                     const personalMemory = await getPersonalMemory();
                     const learnedRules = (businessMemory.owner_instructions || []).map(r => `- ${r}`).join('\n');
@@ -1109,7 +1081,6 @@ Respond ONLY with raw JSON:
             }
         });
     } catch (startErr) {
-        isStartingSocket = false;
         console.error('❌ [startDrake FATAL]:', startErr && startErr.message ? startErr.message : startErr);
         setTimeout(() => startDrake(), 3000);
     }
