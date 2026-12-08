@@ -9,24 +9,24 @@ const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
-// Prevent unhandled rejections from crashing the process
+// Global safety nets so an unexpected promise rejection never kills the process
 process.on('unhandledRejection', (err) => {
-    console.error('⚠️ Unhandled Rejection:', err?.message || err);
+    console.error('❌ [UNHANDLED REJECTION]:', err && err.message ? err.message : err);
 });
 process.on('uncaughtException', (err) => {
-    console.error('⚠️ Uncaught Exception:', err?.message || err);
+    console.error('❌ [UNCAUGHT EXCEPTION]:', err && err.message ? err.message : err);
 });
 
-// 1. Express Server (Live QR + Render Keep-Alive + ESP32 Endpoint)
+// 1. Express Server
 const app = express();
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '1mb' }));
 
 const PORT = process.env.PORT || 8000;
 const ESP32_API_KEY = process.env.ESP32_API_KEY || "change-this-secret";
+const MODEL_NAME = 'gemini-3.5-flash-lite';
 
 let latestQR = "";
 let isConnected = false;
-let isReconnecting = false;
 
 // 2. MQTT Setup (WSS TLS on Port 8884)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -35,9 +35,9 @@ let mqttConnected = false;
 let latestHubTelemetry = "NO TELEMETRY";
 
 const mqttOptions = {
-    clientId: 'drake-cloud-' + Math.random().toString(16).substring(2, 10),
+    clientId: 'drake-cloud-hub-' + Math.random().toString(16).substring(2, 10),
     clean: true,
-    reconnectPeriod: 4000,
+    reconnectPeriod: 3000,
     connectTimeout: 10000,
 };
 if (process.env.MQTT_USERNAME) {
@@ -51,18 +51,19 @@ mqttClient.on('connect', () => {
     mqttConnected = true;
     console.log(`⚡ [MQTT] Connected to ${MQTT_URL}`);
     mqttClient.subscribe(`${MQTT_PREFIX}/status`, { qos: 0 }, (err) => {
-        if (err) console.error('❌ [MQTT SUB ERROR]', err.message);
+        if (err) console.error('❌ [MQTT SUBSCRIBE ERROR]:', err.message);
     });
 });
 
 mqttClient.on('message', (topic, payload) => {
     if (topic === `${MQTT_PREFIX}/status`) {
-        latestHubTelemetry = payload.toString();
+        latestHubTelemetry = payload ? payload.toString() : "NO TELEMETRY";
+        console.log(`📡 [MQTT STATUS] ${latestHubTelemetry}`);
     }
 });
 
 mqttClient.on('error', (err) => {
-    console.error('❌ [MQTT ERROR]', err.message);
+    console.error('❌ [MQTT ERROR]:', err && err.message ? err.message : err);
 });
 
 mqttClient.on('close', () => {
@@ -72,16 +73,23 @@ mqttClient.on('close', () => {
 function publishMqtt(subtopic, payload) {
     const topic = `${MQTT_PREFIX}/${subtopic}`;
     if (!mqttClient || !mqttClient.connected) {
-        console.error(`❌ Cannot publish to ${topic}: MQTT not connected`);
+        console.error(`❌ [MQTT] Cannot publish to ${topic}: disconnected`);
         return false;
     }
-    mqttClient.publish(topic, String(payload), { qos: 0, retain: false });
-    console.log(`📤 [MQTT PUB] ${topic} <= ${payload}`);
-    return true;
+    try {
+        mqttClient.publish(topic, String(payload), { qos: 0, retain: false }, (err) => {
+            if (err) console.error(`❌ [MQTT PUB ERR] ${topic}:`, err.message);
+            else console.log(`📤 [MQTT PUB] ${topic} <= ${payload}`);
+        });
+        return true;
+    } catch (e) {
+        console.error(`❌ [MQTT PUB EXCEPTION] ${topic}:`, e.message);
+        return false;
+    }
 }
 
 function hexToClkPacket(hexColor) {
-    const clean = (hexColor || '#FFFFFF').replace('#', '').padEnd(6, '0');
+    const clean = String(hexColor || '#FFFFFF').replace('#', '').padEnd(6, '0');
     const r = (parseInt(clean.slice(0, 2), 16) || 0).toString(16).toUpperCase().padStart(2, '0');
     const g = (parseInt(clean.slice(2, 4), 16) || 0).toString(16).toUpperCase().padStart(2, '0');
     const b = (parseInt(clean.slice(4, 6), 16) || 0).toString(16).toUpperCase().padStart(2, '0');
@@ -93,9 +101,10 @@ function executeLightCommand(cmd) {
     const { target, state, hex } = cmd;
 
     if (target === 'all') {
-        const ok = publishMqtt('all', state === 'OFF' ? 'OFF' : 'ON');
-        if (ok && state === 'ON' && hex) {
-            setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 900);
+        const nextState = state === 'OFF' ? 'OFF' : 'ON';
+        const ok = publishMqtt('all', nextState);
+        if (ok && nextState === 'ON' && hex) {
+            setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 1200);
         }
         return ok;
     }
@@ -104,7 +113,7 @@ function executeLightCommand(cmd) {
         if (state === 'OFF') return publishMqtt('clk', 'OFF');
         const ok = publishMqtt('clk', 'ON');
         if (ok && hex) {
-            setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 450);
+            setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(hex)), 600);
         }
         return ok;
     }
@@ -113,17 +122,17 @@ function executeLightCommand(cmd) {
         return publishMqtt('gatt', state === 'OFF' ? 'OFF' : 'ON');
     }
 
-    if (target === 'preset' && cmd.preset_data) {
+    if (target === 'preset' && cmd.preset_data && typeof cmd.preset_data === 'object') {
         const p = cmd.preset_data;
         if (p.clk_state === 'OFF') {
             publishMqtt('clk', 'OFF');
         } else if (p.clk_state === 'ON') {
             publishMqtt('clk', 'ON');
             if (p.clk_hex) {
-                setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(p.clk_hex)), 450);
+                setTimeout(() => publishMqtt('clk/rgb', hexToClkPacket(p.clk_hex)), 600);
             }
         }
-        if (p.gatt_state) {
+        if (p.gatt_state === 'ON' || p.gatt_state === 'OFF') {
             setTimeout(() => publishMqtt('gatt', p.gatt_state), 2200);
         }
         return true;
@@ -139,24 +148,15 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANO
 const OWNER_PHONE = '9372486797';
 const OWNER_JID = `91${OWNER_PHONE}@s.whatsapp.net`;
 
-let currentOwnerMode = 'personal'; // 'personal' | 'business'
+let currentOwnerMode = 'personal';
 let activeSock = null;
 const botSentIds = new Set();
 const processedMsgIds = new Set();
 const groupReplyModes = new Map();
 const groupNameCache = new Map();
 
-function rememberId(set, id, maxSize = 600) {
-    if (!id) return;
-    set.add(id);
-    if (set.size > maxSize) {
-        const oldest = set.values().next().value;
-        set.delete(oldest);
-    }
-}
-
 function extractText(m) {
-    if (!m) return "";
+    if (!m || typeof m !== 'object') return "";
     return m.conversation
         || m.extendedTextMessage?.text
         || m.ephemeralMessage?.message?.conversation
@@ -166,9 +166,14 @@ function extractText(m) {
         || "";
 }
 
-function parseJsonLoose(text) {
-    if (!text) return null;
-    const cleaned = text.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+function parseJsonSafe(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const cleaned = rawText
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
     try {
         return JSON.parse(cleaned);
     } catch (_) {
@@ -184,6 +189,14 @@ function parseJsonLoose(text) {
     }
 }
 
+async function generateDrakeText(prompt) {
+    const res = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: prompt
+    });
+    return res && typeof res.text === 'string' ? res.text.trim() : "";
+}
+
 // --- DATABASE HELPERS ---
 async function getPersonalMemory() {
     try {
@@ -193,12 +206,15 @@ async function getPersonalMemory() {
             .eq('id', 'main')
             .maybeSingle();
 
-        if (error || !data) return { owner_name: "Himnish", core_memories: [], light_presets: {} };
-        const mem = data.data || {};
+        if (error || !data || !data.data) {
+            return { owner_name: "Himnish", core_memories: [], light_presets: {} };
+        }
+        const mem = data.data;
         if (!Array.isArray(mem.core_memories)) mem.core_memories = [];
         if (!mem.light_presets || typeof mem.light_presets !== 'object') mem.light_presets = {};
         return mem;
     } catch (e) {
+        console.error('❌ [getPersonalMemory]:', e.message);
         return { owner_name: "Himnish", core_memories: [], light_presets: {} };
     }
 }
@@ -208,9 +224,9 @@ async function savePersonalMemory(jsonPayload) {
         const { error } = await supabase
             .from('drake_memory')
             .upsert({ id: 'main', data: jsonPayload }, { onConflict: 'id' });
-        if (error) console.error("❌ Error saving drake_memory:", error.message);
+        if (error) console.error('❌ [savePersonalMemory]:', error.message);
     } catch (e) {
-        console.error("❌ Exception saving drake_memory:", e.message);
+        console.error('❌ [savePersonalMemory exception]:', e.message);
     }
 }
 
@@ -222,11 +238,14 @@ async function getBusinessMemory() {
             .eq('id', 'main')
             .maybeSingle();
 
-        if (error || !data) return { business_name: "BOMBEAT", location: "Mumbai", owner_instructions: [] };
-        const mem = data.data || {};
-        if (!Array.isArray(mem.owner_instructions)) mem.owner_instructions = [];
-        return mem;
+        if (error || !data || !data.data) {
+            return { business_name: "BOMBEAT", location: "Mumbai", owner_instructions: [] };
+        }
+        const biz = data.data;
+        if (!Array.isArray(biz.owner_instructions)) biz.owner_instructions = [];
+        return biz;
     } catch (e) {
+        console.error('❌ [getBusinessMemory]:', e.message);
         return { business_name: "BOMBEAT", location: "Mumbai", owner_instructions: [] };
     }
 }
@@ -236,8 +255,13 @@ async function saveBusinessMemory(jsonPayload) {
         const { error } = await supabase
             .from('business_instructions')
             .upsert({ id: 'main', data: jsonPayload }, { onConflict: 'id' });
-        return !error;
+        if (error) {
+            console.error('❌ [saveBusinessMemory]:', error.message);
+            return false;
+        }
+        return true;
     } catch (e) {
+        console.error('❌ [saveBusinessMemory exception]:', e.message);
         return false;
     }
 }
@@ -250,20 +274,23 @@ async function getChatRecord(recordId) {
             .eq('phone_number', String(recordId))
             .maybeSingle();
 
-        if (error || !data) return { chat_history: [], overall_info: "", sender_name: "" };
+        if (error || !data) {
+            return { chat_history: [], overall_info: "", sender_name: "" };
+        }
         return {
             chat_history: Array.isArray(data.chat_history) ? data.chat_history.slice(-10) : [],
             overall_info: typeof data.overall_info === 'string' ? data.overall_info : "",
-            sender_name: data.sender_name || ""
+            sender_name: typeof data.sender_name === 'string' ? data.sender_name : ""
         };
     } catch (e) {
+        console.error('❌ [getChatRecord]:', e.message);
         return { chat_history: [], overall_info: "", sender_name: "" };
     }
 }
 
 async function saveChatRecord(recordId, displayName, history, overallInfo) {
     const trimmedHistory = Array.isArray(history) ? history.slice(-10) : [];
-    const safeOverall = typeof overallInfo === "string" ? overallInfo : "";
+    const safeOverall = typeof overallInfo === 'string' ? overallInfo : "";
 
     try {
         const { error } = await supabase
@@ -276,9 +303,11 @@ async function saveChatRecord(recordId, displayName, history, overallInfo) {
                 updated_at: new Date().toISOString()
             }, { onConflict: 'phone_number' });
 
-        if (error) console.error("❌ chats_history write error:", error.message);
+        if (error) {
+            console.error('❌ [saveChatRecord]:', error.message);
+        }
     } catch (e) {
-        console.error("❌ chats_history exception:", e.message);
+        console.error('❌ [saveChatRecord exception]:', e.message);
     }
 }
 
@@ -287,25 +316,28 @@ async function getAllChatsForAnalysis() {
         const { data, error } = await supabase
             .from('chats_history')
             .select('phone_number, sender_name, chat_history, overall_info, updated_at');
-        return error || !Array.isArray(data) ? [] : data;
+        if (error || !Array.isArray(data)) return [];
+        return data;
     } catch (e) {
+        console.error('❌ [getAllChatsForAnalysis]:', e.message);
         return [];
     }
 }
 
 // --- PERSISTENT SCHEDULER ENGINE ---
 async function createScheduleItem({ title, action_type, payload, run_at, recurrence }) {
+    if (!run_at || Number.isNaN(Date.parse(run_at))) {
+        console.error('❌ [createScheduleItem] Invalid run_at:', run_at);
+        return null;
+    }
     try {
-        const parsedDate = new Date(run_at);
-        if (Number.isNaN(parsedDate.getTime())) return null;
-
         const { data, error } = await supabase
             .from('drake_schedules')
             .insert({
-                title: title || "Scheduled Task",
-                action_type: action_type || 'light',
-                payload: payload || {},
-                run_at: parsedDate.toISOString(),
+                title: String(title || "Scheduled Task"),
+                action_type: action_type === 'whatsapp_msg' ? 'whatsapp_msg' : 'light',
+                payload: payload && typeof payload === 'object' ? payload : {},
+                run_at: new Date(run_at).toISOString(),
                 recurrence: recurrence === 'daily' ? 'daily' : 'once',
                 active: true
             })
@@ -313,12 +345,12 @@ async function createScheduleItem({ title, action_type, payload, run_at, recurre
             .maybeSingle();
 
         if (error) {
-            console.error("❌ Failed to save schedule:", error.message);
+            console.error('❌ [createScheduleItem]:', error.message);
             return null;
         }
         return data;
     } catch (e) {
-        console.error("❌ Schedule exception:", e.message);
+        console.error('❌ [createScheduleItem exception]:', e.message);
         return null;
     }
 }
@@ -330,7 +362,8 @@ async function getActiveSchedules() {
             .select('*')
             .eq('active', true)
             .order('run_at', { ascending: true });
-        return error || !Array.isArray(data) ? [] : data;
+        if (error || !Array.isArray(data)) return [];
+        return data.filter(row => row && row.id);
     } catch (e) {
         return [];
     }
@@ -350,17 +383,15 @@ async function cancelSchedules(keyword) {
         }
         return true;
     } catch (e) {
+        console.error('❌ [cancelSchedules]:', e.message);
         return false;
     }
 }
 
-let schedulerRunning = false;
 setInterval(async () => {
-    if (schedulerRunning) return;
-    schedulerRunning = true;
-
     try {
-        const nowIso = new Date().toISOString();
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
         const { data: dueItems, error } = await supabase
             .from('drake_schedules')
             .select('*')
@@ -373,7 +404,7 @@ setInterval(async () => {
             if (!item || !item.id) continue;
 
             try {
-                console.log(`⏰ [EXECUTING SCHEDULE] ${item.title || item.id} (${item.action_type})`);
+                console.log(`⏰ [SCHEDULE DUE] ${item.title || item.id} (${item.action_type})`);
 
                 if (item.action_type === 'light') {
                     executeLightCommand(item.payload);
@@ -383,8 +414,8 @@ setInterval(async () => {
                             text: `⏰ *Scheduled Light Action Executed:* ${item.title || 'Light Action'}`
                         });
                         if (sent?.key?.id) {
-                            rememberId(botSentIds, sent.key.id);
-                            rememberId(processedMsgIds, sent.key.id);
+                            botSentIds.add(sent.key.id);
+                            processedMsgIds.add(sent.key.id);
                         }
                     }
                 } else if (item.action_type === 'whatsapp_msg' && activeSock && isConnected) {
@@ -394,41 +425,52 @@ setInterval(async () => {
                         targetJid = item.payload.phone;
                     } else if (rawTarget.includes(OWNER_PHONE)) {
                         targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
-                    } else {
+                    } else if (rawTarget) {
                         const formatted = rawTarget.length === 10 ? `91${rawTarget}` : rawTarget;
                         targetJid = `${formatted}@s.whatsapp.net`;
                     }
 
-                    const sent = await activeSock.sendMessage(targetJid, { text: item.payload?.message || item.title || '' });
-                    if (sent?.key?.id) {
-                        rememberId(botSentIds, sent.key.id);
-                        rememberId(processedMsgIds, sent.key.id);
+                    if (targetJid) {
+                        const sent = await activeSock.sendMessage(targetJid, {
+                            text: String(item.payload?.message || item.title || '')
+                        });
+                        if (sent?.key?.id) {
+                            botSentIds.add(sent.key.id);
+                            processedMsgIds.add(sent.key.id);
+                        }
                     }
                 }
 
                 if (item.recurrence === 'daily') {
-                    const baseMs = Date.parse(item.run_at);
-                    let nextDate = new Date(Number.isNaN(baseMs) ? Date.now() + 86400000 : baseMs + 86400000);
-                    while (nextDate.getTime() <= Date.now()) {
-                        nextDate = new Date(nextDate.getTime() + 86400000);
+                    const parsedMs = Date.parse(item.run_at);
+                    let nextMs = (Number.isNaN(parsedMs) ? nowMs : parsedMs) + 86400000;
+                    while (nextMs <= Date.now()) {
+                        nextMs += 86400000;
                     }
-                    await supabase.from('drake_schedules').update({ run_at: nextDate.toISOString() }).eq('id', item.id);
+                    await supabase
+                        .from('drake_schedules')
+                        .update({ run_at: new Date(nextMs).toISOString() })
+                        .eq('id', item.id);
                 } else {
-                    await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
+                    await supabase
+                        .from('drake_schedules')
+                        .update({ active: false })
+                        .eq('id', item.id);
                 }
             } catch (itemErr) {
-                console.error(`⚠️ Schedule item error (${item.id}):`, itemErr.message);
-                await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
+                console.error(`⚠️ [SCHEDULE ITEM ERR ${item.id}]:`, itemErr.message);
+                await supabase
+                    .from('drake_schedules')
+                    .update({ active: false })
+                    .eq('id', item.id);
             }
         }
     } catch (e) {
-        console.error("⚠️ Scheduler loop error:", e.message);
-    } finally {
-        schedulerRunning = false;
+        console.error('⚠️ [SCHEDULER LOOP ERR]:', e.message);
     }
 }, 15000);
 
-// APPEND-ONLY FACT EXTRACTOR (non-blocking, skips casual banter)
+// APPEND-ONLY FACT EXTRACTOR
 async function appendPermanentFactIfWorthwhile({
     recordId,
     displayName,
@@ -439,7 +481,7 @@ async function appendPermanentFactIfWorthwhile({
     latestMsg,
     currentHistory
 }) {
-    const clean = (latestMsg || '').trim();
+    const clean = String(latestMsg || '').trim();
     if (clean.length < 12 && !/\d/.test(clean)) return;
 
     try {
@@ -447,8 +489,8 @@ async function appendPermanentFactIfWorthwhile({
         const existingFacts = latestRecord.overall_info || "";
 
         const prompt = `
-You are a strict memory archivist. Decide if the latest message contains a PERMANENT, WORTHWHILE FACT (background/story, event details, budget, date, venue, preference, contact detail, role).
-Ignore casual banter, greetings, or simple light toggles.
+You are a strict memory archivist. Decide if the latest message contains any PERMANENT, WORTHWHILE FACT about the person (background/story, requirements, budget, dates, location, preferences, role).
+Ignore casual chit-chat, greetings, or one-off light commands.
 
 Context: ${isGroup ? `WhatsApp Group "${displayName}"` : `Direct Chat with ${displayName}`}
 Speaker: ${senderName} (Phone: ${senderPhone})${isOwnerSender ? " [BOSS]" : ""}
@@ -457,21 +499,20 @@ ${existingFacts || "None yet."}
 
 Latest Message: "${clean}"
 
-Output ONLY:
-- NONE (if no new permanent fact)
-- Or 1 to 2 short bullets starting with "- "
-${isGroup ? `- Include speaker name & phone: "- ${senderName} (${senderPhone}): ..."` : `- Keep short, e.g.: "- Wants singer for 10k"`}
+Instructions:
+- If NO new concrete fact worth remembering permanently, output ONLY: NONE
+- If YES, output ONLY 1 to 2 ultra-short bullet points starting with "- ".
+- ${isGroup ? `Include speaker name & phone: "- ${senderName} (${senderPhone}): ..."` : `Keep ultra-short: "- Wants solo singer for 10k"`}
+- NEVER repeat already saved facts.
 `;
 
-        const res = await ai.models.generateContent({
-            model: 'gemini-3.5-flash-lite',
-            contents: prompt
-        });
-
-        const output = (res.text || "").trim();
+        const output = await generateDrakeText(prompt);
         if (!output || output.toUpperCase() === "NONE" || !output.includes("-")) return;
 
-        const newBullets = output.split("\n").map(l => l.trim()).filter(l => l.startsWith("- "));
+        const newBullets = output
+            .split("\n")
+            .map(l => l.trim())
+            .filter(l => l.startsWith("- "));
         if (newBullets.length === 0) return;
 
         const updatedFacts = existingFacts
@@ -480,14 +521,17 @@ ${isGroup ? `- Include speaker name & phone: "- ${senderName} (${senderPhone}): 
 
         await saveChatRecord(recordId, displayName || latestRecord.sender_name, currentHistory, updatedFacts);
     } catch (e) {
-        console.error("⚠️ Fact extraction error:", e.message);
+        console.error('⚠️ [FACT EXTRACTOR]:', e.message);
     }
 }
 
 // --- HTTP ROUTES ---
 app.get('/', (req, res) => {
     if (isConnected) {
-        return res.send(`<h2>🚀 Drake Unified Bot is Online!</h2><p>MQTT (${MQTT_URL}): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`);
+        return res.send(
+            `<h2>🚀 Drake Unified Bot is Online!</h2>` +
+            `<p>MQTT (<code>${MQTT_URL}</code>): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`
+        );
     }
     if (!latestQR) {
         return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
@@ -511,7 +555,6 @@ app.get('/reset-qr', (req, res) => {
         }
         latestQR = "";
         isConnected = false;
-        isReconnecting = false;
         startDrake();
         res.send('<h2>♻️ Session wiped! Generating a fresh QR code...</h2><script>setTimeout(()=>{window.location="/"}, 3000)</script>');
     } catch (e) {
@@ -519,7 +562,6 @@ app.get('/reset-qr', (req, res) => {
     }
 });
 
-// Safe HTTP endpoint for ESP32
 app.post('/esp32', async (req, res) => {
     try {
         const token = req.headers['x-api-key'];
@@ -535,43 +577,40 @@ app.post('/esp32', async (req, res) => {
         const personalMemory = await getPersonalMemory();
         const businessMemory = await getBusinessMemory();
 
-        if (light_cmd) {
+        if (light_cmd && typeof light_cmd === 'object') {
             if (light_cmd.target === 'preset' && light_cmd.preset_name) {
-                light_cmd.preset_data = personalMemory.light_presets[light_cmd.preset_name.toLowerCase().trim()] || null;
+                light_cmd.preset_data = personalMemory.light_presets[String(light_cmd.preset_name).toLowerCase().trim()] || null;
             }
             executeLightCommand(light_cmd);
         }
 
-        const record = await getChatRecord(device_id);
+        const safeDeviceId = String(device_id || "esp32-hub");
+        const record = await getChatRecord(safeDeviceId);
         let history = record.chat_history;
         const overallInfo = record.overall_info;
 
         let reply = "Light command executed.";
         if (message) {
             const prompt = mode === "business"
-                ? `You are Drake for BOMBEAT. Business rules: ${JSON.stringify(businessMemory.owner_instructions || [])}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${device_id}) says: "${message}". Reply concisely:`
-                : `You are Drake, Himnish's personal AI assistant. Core memories: ${JSON.stringify(personalMemory.core_memories || [])}. Light presets: ${JSON.stringify(personalMemory.light_presets || {})}. Facts: ${overallInfo || "None"}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${device_id}) says: "${message}". Reply concisely:`;
+                ? `You are Drake for BOMBEAT. Business rules: ${JSON.stringify(businessMemory.owner_instructions || [])}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${safeDeviceId}) says: "${message}". Reply concisely:`
+                : `You are Drake, Himnish's personal AI assistant. Core memories: ${JSON.stringify(personalMemory.core_memories || [])}. Light presets: ${JSON.stringify(personalMemory.light_presets || {})}. Facts: ${overallInfo || "None"}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${safeDeviceId}) says: "${message}". Reply concisely:`;
 
-            const aiRes = await ai.models.generateContent({
-                model: 'gemini-3.5-flash-lite',
-                contents: prompt
-            });
-            reply = (aiRes.text || "").trim() || "Acknowledged.";
+            reply = (await generateDrakeText(prompt)) || "Roger that.";
 
-            history.push({ role: 'user', sender: device_id, content: String(message), timestamp: new Date().toISOString() });
+            history.push({ role: 'user', sender: safeDeviceId, content: String(message), timestamp: new Date().toISOString() });
             history.push({ role: 'assistant', sender: 'Drake', content: reply, timestamp: new Date().toISOString() });
-            await saveChatRecord(device_id, device_id, history.slice(-10), overallInfo);
+            await saveChatRecord(safeDeviceId, safeDeviceId, history.slice(-10), overallInfo);
         }
 
         return res.json({
             ok: true,
-            device_id,
+            device_id: safeDeviceId,
             mqtt_connected: mqttConnected,
             hub_telemetry: latestHubTelemetry,
             reply
         });
     } catch (err) {
-        console.error("❌ /esp32 error:", err.message);
+        console.error('❌ [/esp32]:', err.message);
         return res.status(500).json({ ok: false, error: err.message });
     }
 });
@@ -580,9 +619,6 @@ app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${P
 
 // --- WHATSAPP SOCKET CONNECTION ---
 async function startDrake() {
-    if (isReconnecting) return;
-    isReconnecting = true;
-
     try {
         const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
@@ -601,23 +637,21 @@ async function startDrake() {
             if (qr) {
                 latestQR = qr;
                 isConnected = false;
-                isReconnecting = false;
                 console.log('📱 New QR generated! Open your Render URL to scan it.');
             }
             if (connection === 'close') {
                 isConnected = false;
-                isReconnecting = false;
                 const statusCode = (lastDisconnect?.error instanceof Boom)
                     ? lastDisconnect.error.output.statusCode
                     : 0;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+                console.log(`⚠️ [WA] Connection closed (code ${statusCode}). Reconnect: ${shouldReconnect}`);
                 if (shouldReconnect) {
                     setTimeout(() => startDrake(), 2500);
                 }
             } else if (connection === 'open') {
                 latestQR = "";
                 isConnected = true;
-                isReconnecting = false;
                 console.log('🚀 Drake Unified Bot is online and connected!');
             }
         });
@@ -627,16 +661,18 @@ async function startDrake() {
 
             for (const msg of messages) {
                 try {
-                    if (!msg || !msg.message) continue;
-                    const msgId = msg.key?.id;
-                    if (!msgId) continue;
+                    if (!msg || !msg.message || !msg.key || !msg.key.id) continue;
+                    const msgId = msg.key.id;
 
                     if (botSentIds.has(msgId)) {
                         botSentIds.delete(msgId);
                         continue;
                     }
                     if (processedMsgIds.has(msgId)) continue;
-                    rememberId(processedMsgIds, msgId);
+                    processedMsgIds.add(msgId);
+                    if (processedMsgIds.size > 500) {
+                        processedMsgIds.delete(processedMsgIds.values().next().value);
+                    }
 
                     const remoteJid = msg.key.remoteJid || "";
                     if (!remoteJid || remoteJid.includes('status@broadcast')) continue;
@@ -666,24 +702,25 @@ async function startDrake() {
                     if (!messageText) continue;
 
                     const reply = async (text) => {
-                        if (!text) return;
-                        const sent = await sock.sendMessage(remoteJid, { text }, { quoted: msg });
+                        if (!text || !activeSock) return;
+                        const sent = await activeSock.sendMessage(remoteJid, { text: String(text) }, { quoted: msg });
                         if (sent?.key?.id) {
-                            rememberId(botSentIds, sent.key.id);
-                            rememberId(processedMsgIds, sent.key.id);
+                            botSentIds.add(sent.key.id);
+                            processedMsgIds.add(sent.key.id);
                         }
                     };
 
                     const notifyOwner = async (alertText) => {
+                        if (!alertText || !activeSock) return;
                         try {
-                            const targetJid = sock.user?.id ? sock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
-                            const sent = await sock.sendMessage(targetJid, { text: alertText });
+                            const targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
+                            const sent = await activeSock.sendMessage(targetJid, { text: String(alertText) });
                             if (sent?.key?.id) {
-                                rememberId(botSentIds, sent.key.id);
-                                rememberId(processedMsgIds, sent.key.id);
+                                botSentIds.add(sent.key.id);
+                                processedMsgIds.add(sent.key.id);
                             }
                         } catch (err) {
-                            console.error("❌ Failed to send escalation alert:", err.message);
+                            console.error('❌ [notifyOwner]:', err.message);
                         }
                     };
 
@@ -768,8 +805,7 @@ ${recent10}
 Latest from ${senderName} (${rawPhone})${isOwner ? " [BOSS]" : ""}: "${messageText}"
 Reply naturally and briefly for a group chat:`;
 
-                        const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: groupPrompt });
-                        const replyText = (res.text || "").trim();
+                        const replyText = await generateDrakeText(groupPrompt);
                         if (replyText) {
                             groupHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
                             await saveChatRecord(remoteJid, groupName, groupHistory.slice(-10), groupOverallInfo);
@@ -815,8 +851,8 @@ Reply naturally and briefly for a group chat:`;
 
                             try {
                                 const bizPrompt = `You are Drake, Himnish's co-founder/AI brain for BOMBEAT. Himnish added this rule: "${instruction}". Give a quick, sharp 2-line take on it.`;
-                                const res = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: bizPrompt });
-                                if (res.text) replyText = `${replyText}\n\n${res.text.trim()}`;
+                                const opinion = await generateDrakeText(bizPrompt);
+                                if (opinion) replyText = `${replyText}\n\n${opinion}`;
                             } catch (_) {}
 
                             userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
@@ -862,7 +898,7 @@ ${recent10 || "None"}
 
 Himnish's Latest Message: "${messageText}"
 
-Respond ONLY in valid raw JSON (no markdown fences):
+Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fences):
 {
   "reply": "Your natural, sharp, loyal response to Himnish",
   "light_cmd": null OR {
@@ -891,17 +927,13 @@ Respond ONLY in valid raw JSON (no markdown fences):
 }
 `;
 
-                        const res = await ai.models.generateContent({
-                            model: 'gemini-3.5-flash-lite',
-                            contents: ownerBrainPrompt
-                        });
-
-                        const parsed = parseJsonLoose(res.text);
-                        let replyText = parsed ? (parsed.reply || "Done, Boss.") : (res.text || "").trim();
+                        const raw = await generateDrakeText(ownerBrainPrompt);
+                        const parsed = parseJsonSafe(raw);
+                        let replyText = parsed ? (parsed.reply || "Done, Boss.") : raw;
 
                         if (parsed) {
                             if (parsed.save_preset && parsed.save_preset.name) {
-                                const pName = parsed.save_preset.name.toLowerCase().trim();
+                                const pName = String(parsed.save_preset.name).toLowerCase().trim();
                                 personalMemory.light_presets[pName] = {
                                     clk_state: parsed.save_preset.clk_state || "ON",
                                     clk_hex: parsed.save_preset.clk_hex || null,
@@ -912,16 +944,18 @@ Respond ONLY in valid raw JSON (no markdown fences):
 
                             if (parsed.save_memory) {
                                 personalMemory.core_memories.push({
-                                    memory: parsed.save_memory,
+                                    memory: String(parsed.save_memory),
                                     timestamp: new Date().toISOString()
                                 });
                                 await savePersonalMemory(personalMemory);
                             }
 
-                            if (parsed.light_cmd) {
+                            if (parsed.light_cmd && typeof parsed.light_cmd === 'object') {
                                 if (parsed.light_cmd.target === 'preset' && parsed.light_cmd.preset_name) {
-                                    const pData = personalMemory.light_presets[parsed.light_cmd.preset_name.toLowerCase().trim()];
-                                    if (pData) parsed.light_cmd.preset_data = pData;
+                                    const pKey = String(parsed.light_cmd.preset_name).toLowerCase().trim();
+                                    if (personalMemory.light_presets[pKey]) {
+                                        parsed.light_cmd.preset_data = personalMemory.light_presets[pKey];
+                                    }
                                 }
                                 const ok = executeLightCommand(parsed.light_cmd);
                                 if (!ok) {
@@ -929,12 +963,15 @@ Respond ONLY in valid raw JSON (no markdown fences):
                                 }
                             }
 
-                            if (parsed.schedule_action) {
+                            if (parsed.schedule_action && typeof parsed.schedule_action === 'object') {
                                 const sa = parsed.schedule_action;
                                 if (sa.operation === 'create' && sa.run_at_iso) {
-                                    let schedPayload = sa.action_type === 'light' ? (sa.light_payload || {}) : (sa.msg_payload || {});
+                                    const schedPayload = sa.action_type === 'light'
+                                        ? (sa.light_payload || {})
+                                        : (sa.msg_payload || {});
                                     if (sa.action_type === 'light' && schedPayload.target === 'preset' && schedPayload.preset_name) {
-                                        schedPayload.preset_data = personalMemory.light_presets[schedPayload.preset_name.toLowerCase().trim()] || null;
+                                        const pKey = String(schedPayload.preset_name).toLowerCase().trim();
+                                        schedPayload.preset_data = personalMemory.light_presets[pKey] || null;
                                     }
                                     await createScheduleItem({
                                         title: sa.title || "Scheduled Task",
@@ -953,7 +990,9 @@ Respond ONLY in valid raw JSON (no markdown fences):
 
                         userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
                         userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                        await saveChatRecord(senderPhone, senderName, userHistory.slice(-10), overallInfo);
+                        userHistory = userHistory.slice(-10);
+
+                        await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
                         await reply(replyText);
 
                         appendPermanentFactIfWorthwhile({
@@ -964,7 +1003,7 @@ Respond ONLY in valid raw JSON (no markdown fences):
                             isGroup: false,
                             isOwnerSender: true,
                             latestMsg: messageText,
-                            currentHistory: userHistory.slice(-10)
+                            currentHistory: userHistory
                         });
                         continue;
                     }
@@ -1001,13 +1040,9 @@ Respond ONLY with raw JSON:
 }
 `;
 
-                    const res = await ai.models.generateContent({
-                        model: 'gemini-3.5-flash-lite',
-                        contents: clientPrompt
-                    });
-
-                    const parsed = parseJsonLoose(res.text);
-                    const replyText = parsed ? (parsed.reply_to_client || "") : (res.text || "").trim();
+                    const raw = await generateDrakeText(clientPrompt);
+                    const parsed = parseJsonSafe(raw);
+                    const replyText = parsed ? (parsed.reply_to_client || raw) : raw;
                     const shouldEscalate = parsed ? Boolean(parsed.escalate_to_owner) : false;
                     const ownerAlert = parsed ? (parsed.owner_alert || "") : "";
 
@@ -1015,7 +1050,9 @@ Respond ONLY with raw JSON:
 
                     userHistory.push({ role: 'user', sender: senderName, phone: senderPhone, content: messageText, timestamp: new Date().toISOString() });
                     userHistory.push({ role: 'assistant', sender: 'Drake', content: replyText, timestamp: new Date().toISOString() });
-                    await saveChatRecord(senderPhone, senderName, userHistory.slice(-10), overallInfo);
+                    userHistory = userHistory.slice(-10);
+
+                    await saveChatRecord(senderPhone, senderName, userHistory, overallInfo);
                     await reply(replyText);
 
                     appendPermanentFactIfWorthwhile({
@@ -1026,20 +1063,19 @@ Respond ONLY with raw JSON:
                         isGroup: false,
                         isOwnerSender: false,
                         latestMsg: messageText,
-                        currentHistory: userHistory.slice(-10)
+                        currentHistory: userHistory
                     });
 
                     if (shouldEscalate && ownerAlert) {
                         await notifyOwner(`🚨 *BOMBEAT Check-In*\n*Client:* ${senderName} (${senderPhone})\n*Said:* "${messageText}"\n*Drake asks:* ${ownerAlert}`);
                     }
                 } catch (msgErr) {
-                    console.error("❌ Error handling incoming message:", msgErr.message);
+                    console.error('❌ [MESSAGE LOOP ERR]:', msgErr && msgErr.message ? msgErr.message : msgErr);
                 }
             }
         });
-    } catch (bootErr) {
-        console.error("❌ startDrake boot error:", bootErr.message);
-        isReconnecting = false;
+    } catch (startErr) {
+        console.error('❌ [startDrake FATAL]:', startErr && startErr.message ? startErr.message : startErr);
         setTimeout(() => startDrake(), 3000);
     }
 }
