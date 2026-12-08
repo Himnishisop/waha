@@ -3,13 +3,19 @@ const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const express = require('express');
 const mqtt = require('mqtt');
+const fs = require('fs');
+const path = require('path');
 const { GoogleGenAI } = require('@google/genai');
 const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
-// 1. Express Server (Live QR + Render 24/7 Keep-Alive)
+// 1. Express Server (Live QR + Render 24/7 Keep-Alive + ESP32 HTTP API)
 const app = express();
+app.use(express.json());
+
 const PORT = process.env.PORT || 8000;
+const ESP32_API_KEY = process.env.ESP32_API_KEY || "change-this-secret";
+
 let latestQR = "";
 let isConnected = false;
 
@@ -72,7 +78,6 @@ function hexToClkPacket(hexColor) {
     return `7E 00 05 03 ${r} ${g} ${b} 00 EF`;
 }
 
-// Execute any light command or preset
 function executeLightCommand(cmd) {
     if (!cmd || typeof cmd !== 'object') return false;
     const { target, state, hex } = cmd;
@@ -112,33 +117,13 @@ function executeLightCommand(cmd) {
             }
         }
         if (p.gatt_state) {
-            setTimeout(() => publishMqtt('gatt', p.gatt_state), 2000); // Staggered 2s delay matching ESP32 bridge
+            setTimeout(() => publishMqtt('gatt', p.gatt_state), 2000);
         }
         return true;
     }
 
     return false;
 }
-
-app.get('/', (req, res) => {
-    if (isConnected) {
-        return res.send(`<h2>🚀 Drake Unified Bot is Online!</h2><p>MQTT (${MQTT_URL}): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`);
-    }
-    if (!latestQR) {
-        return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
-    }
-    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(latestQR)}`;
-    res.send(`
-        <div style="font-family:sans-serif;text-align:center;margin-top:50px;">
-            <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
-            <img src="${qrImgUrl}" style="border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" />
-            <p>Page auto-refreshes every 15 seconds.</p>
-            <script>setTimeout(()=>location.reload(), 15000)</script>
-        </div>
-    `);
-});
-
-app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${PORT}`));
 
 // 3. Initialize Gemini & Supabase
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -320,7 +305,7 @@ async function cancelSchedules(keyword) {
         }
         const activeList = await getActiveSchedules();
         for (const item of activeList) {
-            if ((item.title || '').toLowerCase().includes(keyword.toLowerCase())) {
+            if (item && item.id && (item.title || '').toLowerCase().includes(keyword.toLowerCase())) {
                 await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
             }
         }
@@ -330,7 +315,6 @@ async function cancelSchedules(keyword) {
     }
 }
 
-// Background loop checking due schedules every 15 seconds
 setInterval(async () => {
     try {
         const nowIso = new Date().toISOString();
@@ -340,43 +324,54 @@ setInterval(async () => {
             .eq('active', true)
             .lte('run_at', nowIso);
 
-        if (error || !dueItems || dueItems.length === 0) return;
+        if (error || !Array.isArray(dueItems) || dueItems.length === 0) return;
 
         for (const item of dueItems) {
-            console.log(`⏰ [EXECUTING SCHEDULE] ${item.title} (${item.action_type})`);
+            if (!item || !item.id) continue;
 
-            if (item.action_type === 'light') {
-                executeLightCommand(item.payload);
-                if (activeSock) {
-                    const targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
-                    const sent = await activeSock.sendMessage(targetJid, {
-                        text: `⏰ *Scheduled Light Action Executed:* ${item.title}`
-                    });
-                    if (sent?.key?.id) botSentIds.add(sent.key.id);
+            try {
+                console.log(`⏰ [EXECUTING SCHEDULE] ${item.title || item.id} (${item.action_type})`);
+
+                if (item.action_type === 'light') {
+                    executeLightCommand(item.payload);
+                    if (activeSock && isConnected) {
+                        const targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
+                        const sent = await activeSock.sendMessage(targetJid, {
+                            text: `⏰ *Scheduled Light Action Executed:* ${item.title || 'Light Action'}`
+                        });
+                        if (sent?.key?.id) botSentIds.add(sent.key.id);
+                    }
+                } else if (item.action_type === 'whatsapp_msg' && activeSock && isConnected) {
+                    const rawTarget = String(item.payload?.phone || OWNER_PHONE).replace(/\D/g, '');
+                    let targetJid;
+                    if (String(item.payload?.phone || '').includes('@')) {
+                        targetJid = item.payload.phone;
+                    } else if (rawTarget.includes(OWNER_PHONE)) {
+                        targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
+                    } else {
+                        const formatted = rawTarget.length === 10 ? `91${rawTarget}` : rawTarget;
+                        targetJid = `${formatted}@s.whatsapp.net`;
+                    }
+
+                    const sent = await activeSock.sendMessage(targetJid, { text: item.payload?.message || item.title || '' });
+                    if (sent?.key?.id) {
+                        botSentIds.add(sent.key.id);
+                        processedMsgIds.add(sent.key.id);
+                    }
                 }
-            } else if (item.action_type === 'whatsapp_msg' && activeSock) {
-                const rawTarget = String(item.payload?.phone || OWNER_PHONE).replace(/\D/g, '');
-                let targetJid;
-                if (String(item.payload?.phone || '').includes('@')) {
-                    targetJid = item.payload.phone;
-                } else if (rawTarget.includes(OWNER_PHONE)) {
-                    targetJid = activeSock.user?.id ? activeSock.user.id.replace(/:\d+@/, '@') : OWNER_JID;
+
+                if (item.recurrence === 'daily') {
+                    const baseMs = Date.parse(item.run_at);
+                    let nextDate = new Date(Number.isNaN(baseMs) ? Date.now() + 86400000 : baseMs + 86400000);
+                    while (nextDate.getTime() <= Date.now()) {
+                        nextDate = new Date(nextDate.getTime() + 86400000);
+                    }
+                    await supabase.from('drake_schedules').update({ run_at: nextDate.toISOString() }).eq('id', item.id);
                 } else {
-                    const formatted = rawTarget.length === 10 ? `91${rawTarget}` : rawTarget;
-                    targetJid = `${formatted}@s.whatsapp.net`;
+                    await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
                 }
-
-                const sent = await activeSock.sendMessage(targetJid, { text: item.payload?.message || item.title });
-                if (sent?.key?.id) {
-                    botSentIds.add(sent.key.id);
-                    processedMsgIds.add(sent.key.id);
-                }
-            }
-
-            if (item.recurrence === 'daily') {
-                const nextRun = new Date(new Date(item.run_at).getTime() + 24 * 60 * 60 * 1000).toISOString();
-                await supabase.from('drake_schedules').update({ run_at: nextRun }).eq('id', item.id);
-            } else {
+            } catch (itemErr) {
+                console.error(`⚠️ Error running schedule ${item.id}:`, itemErr.message);
                 await supabase.from('drake_schedules').update({ active: false }).eq('id', item.id);
             }
         }
@@ -442,6 +437,99 @@ Instructions:
     }
 }
 
+// --- HTTP ROUTES ---
+app.get('/', (req, res) => {
+    if (isConnected) {
+        return res.send(`<h2>🚀 Drake Unified Bot is Online!</h2><p>MQTT (${MQTT_URL}): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`);
+    }
+    if (!latestQR) {
+        return res.send('<h2>⏳ Generating QR code... Refresh in 3 seconds.</h2><script>setTimeout(()=>location.reload(), 3000)</script>');
+    }
+    const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(latestQR)}`;
+    res.send(`
+        <div style="font-family:sans-serif;text-align:center;margin-top:50px;">
+            <h2>📱 Scan with WhatsApp (Linked Devices)</h2>
+            <img src="${qrImgUrl}" style="border:10px solid #fff;box-shadow:0 0 15px rgba(0,0,0,0.2);" />
+            <p>Page auto-refreshes every 15 seconds.</p>
+            <script>setTimeout(()=>location.reload(), 15000)</script>
+        </div>
+    `);
+});
+
+app.get('/reset-qr', (req, res) => {
+    try {
+        const authDir = path.join(__dirname, 'auth_info_baileys');
+        if (fs.existsSync(authDir)) {
+            fs.rmSync(authDir, { recursive: true, force: true });
+        }
+        latestQR = "";
+        isConnected = false;
+        startDrake();
+        res.send('<h2>♻️ Session wiped! Generating a fresh QR code...</h2><script>setTimeout(()=>{window.location="/"}, 3000)</script>');
+    } catch (e) {
+        res.status(500).send(`Error resetting session: ${e.message}`);
+    }
+});
+
+// Direct HTTP endpoint for ESP32 (no WhatsApp required)
+app.post('/esp32', async (req, res) => {
+    try {
+        const token = req.headers['x-api-key'];
+        if (token !== ESP32_API_KEY) {
+            return res.status(401).json({ error: "Unauthorized" });
+        }
+
+        const { message, device_id = "esp32-hub", mode = "personal", light_cmd } = req.body || {};
+        if (!message && !light_cmd) {
+            return res.status(400).json({ error: "Missing 'message' or 'light_cmd' in JSON body" });
+        }
+
+        const personalMemory = await getPersonalMemory();
+        const businessMemory = await getBusinessMemory();
+
+        if (light_cmd) {
+            if (light_cmd.target === 'preset' && light_cmd.preset_name) {
+                light_cmd.preset_data = personalMemory.light_presets[light_cmd.preset_name.toLowerCase().trim()] || null;
+            }
+            executeLightCommand(light_cmd);
+        }
+
+        const record = await getChatRecord(device_id);
+        let history = record.chat_history;
+        const overallInfo = record.overall_info;
+
+        let reply = "Light command executed.";
+        if (message) {
+            const prompt = mode === "business"
+                ? `You are Drake for BOMBEAT. Business rules: ${JSON.stringify(businessMemory.owner_instructions || [])}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${device_id}) says: "${message}". Reply concisely:`
+                : `You are Drake, Himnish's personal AI assistant. Core memories: ${JSON.stringify(personalMemory.core_memories || [])}. Light presets: ${JSON.stringify(personalMemory.light_presets || {})}. Facts: ${overallInfo || "None"}. Recent: ${JSON.stringify(history.slice(-6))}. ESP32 (${device_id}) says: "${message}". Reply concisely:`;
+
+            const aiRes = await ai.models.generateContent({
+                model: 'gemini-3.5-flash-lite',
+                contents: prompt
+            });
+            reply = (aiRes.text || "").trim();
+
+            history.push({ role: 'user', sender: device_id, content: message, timestamp: new Date().toISOString() });
+            history.push({ role: 'assistant', sender: 'Drake', content: reply, timestamp: new Date().toISOString() });
+            await saveChatRecord(device_id, device_id, history.slice(-10), overallInfo);
+        }
+
+        return res.json({
+            ok: true,
+            device_id,
+            mqtt_connected: mqttConnected,
+            hub_telemetry: latestHubTelemetry,
+            reply
+        });
+    } catch (err) {
+        console.error("❌ /esp32 error:", err.message);
+        return res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Server listening on port ${PORT}`));
+
 // --- WHATSAPP SOCKET CONNECTION ---
 async function startDrake() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
@@ -473,7 +561,7 @@ async function startDrake() {
         } else if (connection === 'open') {
             latestQR = "";
             isConnected = true;
-            console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory) is online!');
+            console.log('🚀 Drake Unified Bot (MQTT WSS:8884 + Scheduler + Memory + ESP32 API) is online!');
         }
     });
 
@@ -687,7 +775,6 @@ Reply naturally and briefly for a group chat:`;
                     continue;
                 }
 
-                // Personal Mode with Structured Action Router (Lights, Presets, Schedules, Memory, Analysis, Chat)
                 const allRows = await getAllChatsForAnalysis();
                 const otherRows = allRows.filter(r => !String(r.phone_number).includes(OWNER_PHONE));
                 const activeSchedules = await getActiveSchedules();
@@ -708,7 +795,7 @@ MQTT Connection Status: ${mqttConnected ? "CONNECTED" : "DISCONNECTED"} | Hub Te
 
 HARDWARE & LIGHTS SPECS:
 - "all": Master all lights ("ON" or "OFF", optional hex for CLK).
-- "clk" (also called CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors (e.g. "#FF0000" red, "#0000FF" blue, "#800080" purple, "#FF6400" orange, "#FFFFFF" white, "#D90429" crimson).
+- "clk" (also called CLK-BLEDDM / side lights / RGB strip): Supports "ON", "OFF", and RGB hex colors.
 - "gatt" (also called GATT--DEMO / neon light): Binary "ON" or "OFF" only (no colors).
 - Saved Light Presets in Memory: ${JSON.stringify(personalMemory.light_presets || {})}
 
@@ -734,7 +821,7 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
     "preset_name": "name if applying a saved preset, else null"
   },
   "save_preset": null OR {
-    "name": "lowercase preset name (e.g. chill, gaming, studio, red mode)",
+    "name": "lowercase preset name",
     "clk_state": "ON" | "OFF",
     "clk_hex": "#RRGGBB or null",
     "gatt_state": "ON" | "OFF"
@@ -771,7 +858,6 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                     if (parsed) {
                         replyText = parsed.reply || "Done, Boss.";
 
-                        // 1. Save Light Preset if requested
                         if (parsed.save_preset && parsed.save_preset.name) {
                             const pName = parsed.save_preset.name.toLowerCase().trim();
                             personalMemory.light_presets[pName] = {
@@ -782,7 +868,6 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                             await savePersonalMemory(personalMemory);
                         }
 
-                        // 2. Save Core Memory if requested
                         if (parsed.save_memory) {
                             personalMemory.core_memories.push({
                                 memory: parsed.save_memory,
@@ -791,7 +876,6 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                             await savePersonalMemory(personalMemory);
                         }
 
-                        // 3. Execute Immediate Light Command
                         if (parsed.light_cmd) {
                             if (parsed.light_cmd.target === 'preset' && parsed.light_cmd.preset_name) {
                                 const pData = personalMemory.light_presets[parsed.light_cmd.preset_name.toLowerCase().trim()];
@@ -805,7 +889,6 @@ Decide what action(s) to take and respond ONLY in valid raw JSON (no markdown fe
                             }
                         }
 
-                        // 4. Handle Schedule Creation / Cancellation
                         if (parsed.schedule_action) {
                             const sa = parsed.schedule_action;
                             if (sa.operation === 'create' && sa.run_at_iso) {
