@@ -28,7 +28,6 @@ app.use((req, res, next) => {
 const PORT = process.env.PORT || 8000;
 const API_KEY = process.env.ESP32_API_KEY || process.env.DRAKE_API_KEY || "1234";
 const MODEL_NAME = 'gemini-3.5-flash-lite';
-const OWNER_PHONE = process.env.OWNER_PHONE || '9372486797';
 
 // 2. MQTT Setup (WSS TLS on Port 8884)
 const MQTT_URL = process.env.MQTT_URL || 'wss://broker.hivemq.com:8884/mqtt';
@@ -147,6 +146,16 @@ function executeLightCommand(cmd) {
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY);
 
+// In-memory presence state fallback if Supabase write fails
+let fallbackPresenceConfig = {
+    auto_on_present: false,
+    light_target: 'all',
+    light_hex: null,
+    preset_name: null,
+    last_state: 'UNKNOWN',
+    last_updated: null
+};
+
 function parseJsonSafe(rawText) {
     if (!rawText || typeof rawText !== 'string') return null;
     const cleaned = rawText
@@ -188,19 +197,37 @@ async function getPersonalMemory() {
             .maybeSingle();
 
         if (error || !data || !data.data) {
-            return { owner_name: "Himnish", core_memories: [], light_presets: {} };
+            return {
+                owner_name: "Himnish",
+                core_memories: [],
+                light_presets: {},
+                presence_config: { ...fallbackPresenceConfig }
+            };
         }
         const mem = data.data;
         if (!Array.isArray(mem.core_memories)) mem.core_memories = [];
         if (!mem.light_presets || typeof mem.light_presets !== 'object') mem.light_presets = {};
+        mem.presence_config = {
+            ...fallbackPresenceConfig,
+            ...(mem.presence_config && typeof mem.presence_config === 'object' ? mem.presence_config : {})
+        };
+        fallbackPresenceConfig = { ...mem.presence_config };
         return mem;
     } catch (e) {
         console.error('❌ [getPersonalMemory]:', e.message);
-        return { owner_name: "Himnish", core_memories: [], light_presets: {} };
+        return {
+            owner_name: "Himnish",
+            core_memories: [],
+            light_presets: {},
+            presence_config: { ...fallbackPresenceConfig }
+        };
     }
 }
 
 async function savePersonalMemory(jsonPayload) {
+    if (jsonPayload && jsonPayload.presence_config) {
+        fallbackPresenceConfig = { ...fallbackPresenceConfig, ...jsonPayload.presence_config };
+    }
     try {
         const { error } = await supabase
             .from('drake_memory')
@@ -351,6 +378,144 @@ Instructions:
     }
 }
 
+// --- PRESENCE DETECTION & HARD AUTOMATION ---
+function parsePresenceState(body = {}) {
+    const explicit = String(body.presence || body.presence_state || '').trim().toUpperCase();
+    if (explicit === 'PRESENT' || explicit === 'ABSENT') return explicit;
+
+    const text = String(body.message || body.event || '').toUpperCase();
+    if (/PRESENCE\s*=\s*ABSENT|->\s*ABSENT|\bABSENT\b/.test(text)) return 'ABSENT';
+    if (/PRESENCE\s*=\s*PRESENT|->\s*PRESENT|\bPRESENT\b/.test(text)) return 'PRESENT';
+    return null;
+}
+
+function isEspPresenceRequest(req, body = {}) {
+    const source = String(body.source || req.headers['x-client-source'] || '').toLowerCase();
+    const deviceId = String(body.device_id || body.session_id || '').toLowerCase();
+    const hasPresenceState = Boolean(parsePresenceState(body));
+    const isEspOrigin = source.includes('esp') || deviceId.startsWith('esp32') || deviceId.includes('room-hub');
+    return Boolean(body.is_presence_event) || (isEspOrigin && hasPresenceState);
+}
+
+function applyOwnerPresenceRuleFromText(lowerMsg, personalMemory) {
+    const cfg = { ...fallbackPresenceConfig, ...(personalMemory.presence_config || {}) };
+    let changed = false;
+
+    const wantsAutoOn =
+        /\b(always|auto|automatically)\b.*\b(turn on|lights on|switch on)\b.*\b(present|there|enter|back|arrive|room)\b/.test(lowerMsg) ||
+        /\bwhen i('m| am)? (there|present|back|in the room)\b.*\b(turn on|lights on)\b/.test(lowerMsg) ||
+        /\benable presence lights?\b/.test(lowerMsg);
+
+    const wantsAutoOff =
+        /\b(don't|do not|dont|stop|disable)\b.*\b(auto|always)?\s*(turn on|lights on)\b.*\b(present|there|enter|back|room)\b/.test(lowerMsg) ||
+        /\bdisable presence lights?\b/.test(lowerMsg);
+
+    if (wantsAutoOn) {
+        cfg.auto_on_present = true;
+        changed = true;
+    } else if (wantsAutoOff) {
+        cfg.auto_on_present = false;
+        changed = true;
+    }
+
+    const hexMatch = lowerMsg.match(/#([0-9a-f]{6})\b/i);
+    if (hexMatch && (lowerMsg.includes('presence') || lowerMsg.includes('when i am there') || lowerMsg.includes('when i\'m there'))) {
+        cfg.light_hex = `#${hexMatch[1].toUpperCase()}`;
+        cfg.light_target = 'all';
+        changed = true;
+    }
+
+    if (changed) {
+        personalMemory.presence_config = cfg;
+    }
+    return { changed, config: cfg };
+}
+
+async function handleEspPresenceEvent(body = {}) {
+    const presenceState = parsePresenceState(body) || 'UNKNOWN';
+    const deviceId = String(body.device_id || body.session_id || 'esp32-hub').trim();
+    const rawMsg = String(body.message || `Presence=${presenceState}`).trim();
+    const skipAi = body.skip_ai === true || body.ai_reply === false;
+
+    const personalMemory = await getPersonalMemory();
+    const cfg = { ...fallbackPresenceConfig, ...(personalMemory.presence_config || {}) };
+    cfg.last_state = presenceState;
+    cfg.last_updated = new Date().toISOString();
+    personalMemory.presence_config = cfg;
+    await savePersonalMemory(personalMemory);
+
+    let enforcedLightCmd = null;
+    let mqttOk = false;
+
+    if (presenceState === 'ABSENT') {
+        // Hard requirement: ALWAYS turn all lights OFF via MQTT when ABSENT, regardless of AI
+        enforcedLightCmd = { target: 'all', state: 'OFF' };
+        mqttOk = executeLightCommand(enforcedLightCmd);
+        console.log(`🛑 [PRESENCE ABSENT] Forced lights OFF via MQTT (ok=${mqttOk})`);
+    } else if (presenceState === 'PRESENT') {
+        if (cfg.auto_on_present) {
+            enforcedLightCmd = {
+                target: cfg.light_target || 'all',
+                state: 'ON',
+                hex: cfg.light_hex || null
+            };
+            if (cfg.preset_name && personalMemory.light_presets[cfg.preset_name]) {
+                enforcedLightCmd = {
+                    target: 'preset',
+                    preset_name: cfg.preset_name,
+                    preset_data: personalMemory.light_presets[cfg.preset_name]
+                };
+            }
+            mqttOk = executeLightCommand(enforcedLightCmd);
+            console.log(`💡 [PRESENCE PRESENT] Auto-ON enabled -> MQTT executed (ok=${mqttOk})`);
+        } else {
+            console.log(`👀 [PRESENCE PRESENT] Auto-ON disabled -> lights left untouched`);
+        }
+    }
+
+    let reply = skipAi
+        ? (presenceState === 'ABSENT' ? "Presence=ABSENT. Lights forced OFF." : "Presence=PRESENT logged.")
+        : "";
+
+    if (!skipAi) {
+        try {
+            const prompt = `
+You are Drake, Himnish's room AI.
+ESP32 (${deviceId}) reported presence: ${presenceState} (raw: "${rawMsg}").
+Owner presence auto-on setting: ${cfg.auto_on_present ? "ENABLED" : "DISABLED"}.
+MQTT light action taken: ${enforcedLightCmd ? JSON.stringify(enforcedLightCmd) : "NONE"}.
+Reply in 1 short, natural sentence acknowledging the room state.
+`;
+            reply = (await generateDrakeText(prompt)) || (presenceState === 'ABSENT' ? "Lights off, Boss." : "Welcome back, Boss.");
+        } catch (_) {
+            reply = presenceState === 'ABSENT' ? "Lights off, Boss." : "Welcome back, Boss.";
+        }
+    }
+
+    // Save ESP presence log separately from owner's manual chat thread
+    const espRecord = await getChatRecord(`esp_presence:${deviceId}`);
+    const nextHistory = espRecord.chat_history
+        .concat([
+            { role: 'user', sender: deviceId, source: 'esp32', content: rawMsg, timestamp: new Date().toISOString() },
+            { role: 'assistant', sender: 'Drake', content: reply, light_cmd: enforcedLightCmd, timestamp: new Date().toISOString() }
+        ])
+        .slice(-10);
+    await saveChatRecord(`esp_presence:${deviceId}`, `${deviceId} (Presence)`, nextHistory, espRecord.overall_info);
+
+    return {
+        ok: true,
+        source: 'esp32',
+        device_id: deviceId,
+        presence: presenceState,
+        auto_on_present: cfg.auto_on_present,
+        enforced_light_cmd: enforcedLightCmd,
+        mqtt_ok: mqttOk,
+        mqtt_connected: mqttConnected,
+        hub_telemetry: latestHubTelemetry,
+        reply
+    };
+}
+
 // --- SCHEDULER ENGINE ---
 function normalizeRunAtIso(rawRunAt, delaySecondsFallback = null) {
     if (typeof delaySecondsFallback === 'number' && Number.isFinite(delaySecondsFallback) && delaySecondsFallback > 0) {
@@ -461,7 +626,6 @@ async function runDueScheduleItem(item) {
         return true;
     }
 
-    // Log due reminders/notes into scheduler_events in chats_history so HTML/ESP32 can read them
     const logRecord = await getChatRecord('scheduler_events');
     const nextHistory = logRecord.chat_history.concat({
         role: 'assistant',
@@ -540,7 +704,7 @@ setInterval(async () => {
     }
 }, 10000);
 
-// --- SHARED DRAKE BRAIN TURN (USED BY /drake/chat AND /esp32) ---
+// --- SHARED DRAKE BRAIN TURN (OWNER / WEB / NON-PRESENCE) ---
 async function processDrakeTurn({ sessionId, senderName, mode = 'personal', message, lightCmd }) {
     const personalMemory = await getPersonalMemory();
     const businessMemory = await getBusinessMemory();
@@ -563,6 +727,7 @@ async function processDrakeTurn({ sessionId, senderName, mode = 'personal', mess
         return {
             reply: "Light command sent.",
             light_cmd: lightCmd || null,
+            presence_config: personalMemory.presence_config,
             mqtt_connected: mqttConnected,
             hub_telemetry: latestHubTelemetry
         };
@@ -570,6 +735,12 @@ async function processDrakeTurn({ sessionId, senderName, mode = 'personal', mess
 
     const cleanMsg = String(message).trim();
     const lowerMsg = cleanMsg.toLowerCase();
+
+    // Direct owner rule check for presence auto-on
+    const presenceRuleUpdate = applyOwnerPresenceRuleFromText(lowerMsg, personalMemory);
+    if (presenceRuleUpdate.changed) {
+        await savePersonalMemory(personalMemory);
+    }
 
     if (mode === 'business' && (lowerMsg.startsWith('!train ') || lowerMsg.startsWith('add rule:'))) {
         const ruleText = cleanMsg.replace(/^!train\s*/i, '').replace(/^add rule:\s*/i, '').trim();
@@ -600,6 +771,8 @@ Current UTC ISO Time: ${nowIso}
 Current IST Time (Asia/Kolkata, UTC+05:30): ${nowIst}
 Mode: ${mode === 'business' ? 'BUSINESS (BOMBEAT)' : 'PERSONAL'}
 MQTT Status: ${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'} | Hub Telemetry: ${latestHubTelemetry}
+Presence Automation Config: ${JSON.stringify(personalMemory.presence_config || {})}
+(Note: ESP32 ABSENT events ALWAYS force lights OFF via MQTT automatically. PRESENT auto-on is controlled by presence_config.auto_on_present.)
 
 LIGHTS & PRESETS:
 - "all": Master power ("ON" or "OFF", optional hex for CLK).
@@ -623,6 +796,8 @@ Incoming Message from ${safeSenderName} (${safeSessionId}): "${cleanMsg}"
 Respond ONLY in valid raw JSON (no markdown fences):
 {
   "reply": "Direct, sharp, natural response",
+  "presence_auto_on": null OR true OR false,
+  "presence_light_hex": null OR "#RRGGBB",
   "light_cmd": null OR {
     "target": "all" | "clk" | "gatt" | "preset",
     "state": "ON" | "OFF",
@@ -656,6 +831,25 @@ Respond ONLY in valid raw JSON (no markdown fences):
     let appliedLightCmd = null;
 
     if (parsed) {
+        let memoryDirty = false;
+
+        if (typeof parsed.presence_auto_on === 'boolean') {
+            personalMemory.presence_config = {
+                ...fallbackPresenceConfig,
+                ...(personalMemory.presence_config || {}),
+                auto_on_present: parsed.presence_auto_on
+            };
+            memoryDirty = true;
+        }
+        if (parsed.presence_light_hex) {
+            personalMemory.presence_config = {
+                ...fallbackPresenceConfig,
+                ...(personalMemory.presence_config || {}),
+                light_hex: String(parsed.presence_light_hex).toUpperCase()
+            };
+            memoryDirty = true;
+        }
+
         if (parsed.save_preset && parsed.save_preset.name) {
             const pName = String(parsed.save_preset.name).toLowerCase().trim();
             personalMemory.light_presets[pName] = {
@@ -663,7 +857,7 @@ Respond ONLY in valid raw JSON (no markdown fences):
                 clk_hex: parsed.save_preset.clk_hex || null,
                 gatt_state: parsed.save_preset.gatt_state || "ON"
             };
-            await savePersonalMemory(personalMemory);
+            memoryDirty = true;
         }
 
         if (parsed.save_memory) {
@@ -671,6 +865,10 @@ Respond ONLY in valid raw JSON (no markdown fences):
                 memory: String(parsed.save_memory),
                 timestamp: new Date().toISOString()
             });
+            memoryDirty = true;
+        }
+
+        if (memoryDirty) {
             await savePersonalMemory(personalMemory);
         }
 
@@ -742,12 +940,12 @@ Respond ONLY in valid raw JSON (no markdown fences):
     return {
         reply: replyText,
         light_cmd: appliedLightCmd,
+        presence_config: personalMemory.presence_config,
         mqtt_connected: mqttConnected,
         hub_telemetry: latestHubTelemetry
     };
 }
 
-// --- AUTH MIDDLEWARE FOR API ROUTES ---
 function requireApiKey(req, res, next) {
     const token = req.headers['x-api-key'];
     if (!token || token !== API_KEY) {
@@ -760,7 +958,7 @@ function requireApiKey(req, res, next) {
 app.get('/', (req, res) => {
     res.send(
         `<h2>🚀 Drake Core Server Online (No Baileys)</h2>` +
-        `<p>MQTT (<code>${MQTT_URL}</code>): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Hub: <b>${latestHubTelemetry}</b></p>`
+        `<p>MQTT (<code>${MQTT_URL}</code>): <b>${mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</b> | Presence Auto-ON: <b>${fallbackPresenceConfig.auto_on_present ? 'ON' : 'OFF'}</b> | Last State: <b>${fallbackPresenceConfig.last_state}</b></p>`
     );
 });
 
@@ -771,14 +969,41 @@ app.get('/health', (req, res) => {
         mqtt_connected: mqttConnected,
         mqtt_url: MQTT_URL,
         hub_telemetry: latestHubTelemetry,
+        presence_config: fallbackPresenceConfig,
         now_ist: formatIstLabel(new Date().toISOString()),
         now_iso: new Date().toISOString()
     });
 });
 
+app.get('/presence/config', requireApiKey, async (req, res) => {
+    const mem = await getPersonalMemory();
+    return res.json({ ok: true, presence_config: mem.presence_config });
+});
+
+app.post('/presence/config', requireApiKey, async (req, res) => {
+    const mem = await getPersonalMemory();
+    const { auto_on_present, light_target, light_hex, preset_name } = req.body || {};
+    const nextCfg = {
+        ...mem.presence_config,
+        ...(typeof auto_on_present === 'boolean' ? { auto_on_present } : {}),
+        ...(light_target ? { light_target: String(light_target) } : {}),
+        ...(light_hex !== undefined ? { light_hex: light_hex ? String(light_hex).toUpperCase() : null } : {}),
+        ...(preset_name !== undefined ? { preset_name: preset_name ? String(preset_name).toLowerCase().trim() : null } : {})
+    };
+    mem.presence_config = nextCfg;
+    await savePersonalMemory(mem);
+    return res.json({ ok: true, presence_config: nextCfg });
+});
+
 app.post('/drake/chat', requireApiKey, async (req, res) => {
     try {
-        const { session_id, sender_name, mode, message, light_cmd } = req.body || {};
+        const body = req.body || {};
+        if (isEspPresenceRequest(req, body)) {
+            const presenceResult = await handleEspPresenceEvent(body);
+            return res.json(presenceResult);
+        }
+
+        const { session_id, sender_name, mode, message, light_cmd } = body;
         if (!message && !light_cmd) {
             return res.status(400).json({ ok: false, error: "Missing 'message' or 'light_cmd'" });
         }
@@ -796,10 +1021,15 @@ app.post('/drake/chat', requireApiKey, async (req, res) => {
     }
 });
 
-// Preserved /esp32 endpoint for hardware clients
 app.post('/esp32', requireApiKey, async (req, res) => {
     try {
-        const { message, device_id, mode, light_cmd } = req.body || {};
+        const body = req.body || {};
+        if (isEspPresenceRequest(req, body)) {
+            const presenceResult = await handleEspPresenceEvent(body);
+            return res.json(presenceResult);
+        }
+
+        const { message, device_id, mode, light_cmd } = body;
         if (!message && !light_cmd) {
             return res.status(400).json({ ok: false, error: "Missing 'message' or 'light_cmd'" });
         }
@@ -889,5 +1119,5 @@ app.delete('/schedules', requireApiKey, async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 Drake Core Server (No Baileys) listening on port ${PORT}`);
+    console.log(`🌐 Drake Core Server (No Baileys + Presence Rules) listening on port ${PORT}`);
 });
